@@ -1,0 +1,10 @@
+[Unit]
+Description=meteor-detect (Tapo C325WB) を毎夕起動
+
+[Timer]
+# 日没後に起動(季節に合わせて調整)。終了は run-tapo.sh の引数(0515。薄明の誤検出を避ける)。
+OnCalendar=*-*-* 17:30
+Persistent=true
+
+[Install]
+WantedBy=timers.target

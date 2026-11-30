@@ -1,0 +1,103 @@
+# Raspberry Pi 5 で動かす手順(Tapo C325WB)
+
+## 見込み
+
+Pi 5(2GB)での実測(2026-11-29、`bench.sh`):
+
+| | 処理時間 / 動画の長さ | 最大メモリ |
+|---|---|---|
+| stream1(2560×1440・20fps) | 92% | 0.73GB |
+| stream2(1280×720・20fps) | 21% | 0.23GB |
+
+stream1 はぎりぎり、stream2 は余裕あり。8GB の Pi 5 でも CPU は同じなので、速さはほぼ変わらない見込みです。
+(この計測の後、動画ファイル処理でバッチが細切れになる不具合を直したので、stream1 は少し良くなる可能性があります。)
+
+## 用意するもの
+
+- Raspberry Pi 5(8GB 推奨。4GB でも動くはず)
+- Raspberry Pi OS **64bit**(Lite で可)
+- アクティブクーラー(一晩中フル稼働に近いので)
+- 出力の保存先: USB SSD か NAS(SD カードは書き込みで傷むので避ける)
+- 有線 LAN 推奨(stream1 は約0.75Mbps〜。Wi-Fi でも可だが切断が増える)
+
+## 1. ファイルを Pi に送る(デスクトップで実行)
+
+`pi@raspberrypi.local` は自分の Pi のユーザー名・ホスト名に読み替えてください。
+
+```bash
+rsync -av --exclude .git --exclude test.jpg ~/ClaudeCode/meteor-detect/ pi@raspberrypi.local:meteor-detect/
+```
+
+認証情報ファイルと、試験用の動画も送ります。
+
+```bash
+ssh pi@raspberrypi.local 'mkdir -p -m 700 ~/.config/meteor-detect'
+scp -p ~/.config/meteor-detect/tapo.env pi@raspberrypi.local:.config/meteor-detect/
+scp ~/meteor-out/clip.mp4 pi@raspberrypi.local:
+```
+
+## 2. 環境を作る(Pi で実行)
+
+```bash
+~/meteor-detect/tapo/setup-pi.sh
+```
+
+ffmpeg・Python 仮想環境(`~/meteor-venv`)・OpenCV(headless 版)を入れ、systemd のユニットを置きます(この時点では有効化しません)。
+
+## 3. 速度を確かめる(Pi で実行)
+
+```bash
+~/meteor-detect/tapo/bench.sh ~/clip.mp4
+```
+
+「処理時間: ○○秒(動画の長さの ○○%)」が出ます。
+
+- 70% 未満: そのまま stream1 で運用
+- 70〜100%: ぎりぎり。冷却を確認するか stream2 に
+- 100% 以上: stream2 に切り替える(`tapo.env` の `stream1` を `stream2` に書き換えるだけ。マスクは自動で縮みます)
+
+温度も見ておくと安心です(80℃を超えると速度が落ちます)。
+
+```bash
+vcgencmd measure_temp
+```
+
+## 4. 保存先を決める
+
+既定は `~/meteor-out/YYYYMMDD/`。USB SSD などに出すときは、`~/.config/meteor-detect/tapo.env` に1行足します。
+
+```
+METEOR_OUT=/mnt/ssd/meteor-out
+```
+
+## 5. 毎晩自動で動かす(Pi で実行)
+
+17:30 に起動し、翌朝 05:15 に終了(薄明の誤検出を避けるため)します(時刻は `~/.config/systemd/user/meteor-tapo.timer` と `meteor-tapo.service` で変更)。
+
+```bash
+systemctl --user enable --now meteor-tapo.timer
+```
+
+```bash
+sudo loginctl enable-linger $USER
+```
+
+2つ目は、Pi にログインしていなくても動かすための設定です。
+
+今すぐ試しに動かすとき・状態を見るとき:
+
+```bash
+systemctl --user start meteor-tapo.service
+```
+
+```bash
+systemctl --user status meteor-tapo.service
+```
+
+ログは出力フォルダの `atomcam.log` に出ます。「processing is falling behind」が出ていたら処理が追いついていないので、stream2 に切り替えてください。
+
+## メモリについて
+
+フレームの待ち行列は `run-tapo.sh` で40枚(stream1 で約440MB、2秒分)に制限しています(`bench.sh` は20枚)。
+処理が追いついていれば待ち行列はほぼ空なので、実際の使用量は stream1 で約0.7GB、stream2 で約0.25GB です。
+2GB の Pi で苦しいときは `tapo.env` に `METEOR_QUEUE=20` のように書くと減らせます。

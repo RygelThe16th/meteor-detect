@@ -9,12 +9,23 @@ import argparse
 import numpy as np
 import cv2
 from imutils.video import FileVideoStream
-import telnetlib
+
+import warnings
+try:
+    # telnetlib は Python 3.13 で削除。時計確認(-c)専用なので任意にする。
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        import telnetlib
+except ImportError:
+    telnetlib = None
+
 try:
     import apafy as pafy
-except Exception:
-    # pafyを使う場合はpacheが必要。
-    import pafy
+except ImportError:
+    try:
+        import pafy
+    except ImportError:
+        pafy = None
 
 # マルチスレッド関係
 import threading
@@ -53,6 +64,8 @@ class AtomTelnet():
         Args:
           ip_address: Telnet接続先のIPアドレス
         """
+        if telnetlib is None:
+            raise RuntimeError("telnetlib が使えません(Python 3.13 以降)。-c は使用不可です。")
         self.tn = telnetlib.Telnet(ip_address)
         self.tn.read_until(b"login: ")
         self.tn.write(ATOM_CAM_USER.encode('ascii') + b"\n")
@@ -177,6 +190,57 @@ def brightest(img_list):
     return output
 
 
+def make_mask(width, height, mask_file=None, source="ATOMCam", opencl=False):
+    """フレームと同じ形(height, width, 3)・uint8 のマスク画像を作る。
+
+    Args:
+      width, height: フレームのサイズ
+      mask_file: マスク画像ファイル(白=マスクする領域)。サイズが違えばリサイズする。
+      source: 入力ソース名(マスクファイル指定なしの場合の既定マスク選択に使う)
+      opencl: True なら UMat で返す
+
+    Returns:
+      マスク画像。マスク不要の場合は None
+    """
+    if mask_file:
+        mask = cv2.imread(mask_file, cv2.IMREAD_UNCHANGED)
+        if mask is None:
+            raise FileNotFoundError("mask image not found: {}".format(mask_file))
+        if mask.ndim == 2:
+            mask = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
+        elif mask.shape[2] == 4:
+            mask = cv2.cvtColor(mask, cv2.COLOR_BGRA2BGR)
+        if mask.shape[:2] != (height, width):
+            print("# mask {}x{} -> resized to {}x{}".format(
+                mask.shape[1], mask.shape[0], width, height))
+            mask = cv2.resize(mask, (width, height),
+                              interpolation=cv2.INTER_NEAREST)
+    elif source == "YouTube":
+        return None
+    else:
+        # 1920x1080 基準の時刻表示領域を、実際のフレームサイズに合わせて拡縮する。
+        if source == "Subaru":
+            rect = (1660, 980, 1920, 1080)
+        else:
+            rect = (1390, 1010, 1920, 1080)  # ATOM Cam
+        sx, sy = width / 1920, height / 1080
+        mask = np.zeros((height, width, 3), np.uint8)
+        cv2.rectangle(mask,
+                      (int(rect[0] * sx), int(rect[1] * sy)),
+                      (int(rect[2] * sx), int(rect[3] * sy)),
+                      (255, 255, 255), -1)
+
+    mask = np.ascontiguousarray(mask, dtype=np.uint8)
+    return cv2.UMat(mask) if opencl else mask
+
+
+def scaled_min_length(min_length, width):
+    """--min_length 未指定なら、1920幅で30ピクセルを基準に解像度に合わせる。"""
+    if min_length is None:
+        return max(1, round(30 * width / 1920))
+    return min_length
+
+
 def diff(img_list, mask):
     """画像リストから差分画像のリストを作成する。
 
@@ -197,6 +261,26 @@ def diff(img_list, mask):
     return diff_list
 
 
+def diff_brightest(img_list, mask):
+    """brightest(diff(img_list, mask)) と同じ結果を、差分画像を溜めずに求める。
+
+    差分のリストを作らずに逐次 max を取るので、メモリが大幅に少なくて済む
+    (2560x1440 で約200MB/秒 の節約)。マスク処理も各フレーム1回に減らす。
+    """
+    def masked(img):
+        return cv2.bitwise_or(img, mask) if mask is not None else img
+
+    output = None
+    prev = masked(img_list[0])
+    # diff() と同じく、最後のペアは使わない(zip(img_list[:-2], img_list[1:]))。
+    for img in img_list[1:-1]:
+        cur = masked(img)
+        d = cv2.subtract(prev, cur)
+        output = d if output is None else cv2.max(d, output)
+        prev = cur
+    return output
+
+
 def detect(img, min_length):
     """画像上の線状のパターンを流星として検出する。
     Args:
@@ -210,12 +294,18 @@ def detect(img, min_length):
     canny = cv2.Canny(blur, 100, 200, 3)
 
     # The Hough-transform algo:
-    return cv2.HoughLinesP(canny, 1, np.pi/180, 25, minLineLength=min_length, maxLineGap=5)
+    lines = cv2.HoughLinesP(canny, 1, np.pi/180, 25,
+                            minLineLength=min_length, maxLineGap=5)
+    # OpenCV 5 では未検出時に None ではなく空配列が返るので None にそろえる。
+    if lines is None or len(lines) == 0:
+        return None
+    return lines
 
 
 class AtomCam:
     def __init__(self, video_url=ATOM_CAM_RTSP, output=None, end_time="0600",
-                 clock=False, mask=None, minLineLength=30, opencl=False):
+                 clock=False, mask=None, minLineLength=30, opencl=False,
+                 queue_size=200):
         self._running = False
         # video device url or movie file path
         self.capture = None
@@ -266,30 +356,15 @@ class AtomCam:
             # 内蔵時計のチェック
             check_clock()
 
-        if mask:
-            # マスク画像指定の場合
-            self.mask = cv2.imread(mask)
-        else:
-            # 時刻表示部分のマスクを作成
-            if self.opencl:
-                zero = cv2.UMat((1080, 1920), cv2.CV_8UC3)
-            else:
-                zero = np.zeros((1080, 1920, 3), np.uint8)
+        # マスク(フレームサイズに合わせて作成・リサイズ)
+        self.mask = make_mask(self.WIDTH, self.HEIGHT, mask,
+                              self.source, self.opencl)
 
-            if self.source == "Subaru":
-                # mask SUBRU/Mauna-Kea timestamp
-                self.mask = cv2.rectangle(
-                    zero, (1660, 980), (1920, 1080), (255, 255, 255), -1)
-            elif self.source == "YouTube":
-                # no mask
-                self.mask = None
-            else:
-                # mask ATOM Cam timestamp
-                self.mask = cv2.rectangle(
-                    zero, (1390, 1010), (1920, 1080), (255, 255, 255), -1)
-
-        self.min_length = minLineLength
-        self.image_queue = queue.Queue(maxsize=200)
+        self.min_length = scaled_min_length(minLineLength, self.WIDTH)
+        print("# frame {}x{} @ {}fps, min_length={}".format(
+            self.WIDTH, self.HEIGHT, self.FPS, self.min_length))
+        # フレームの待ち行列。2560x1440 では1枚約11MB(200枚で約2.2GB)。
+        self.image_queue = queue.Queue(maxsize=queue_size)
 
     def __del__(self):
         now = datetime.now()
@@ -300,7 +375,11 @@ class AtomCam:
 
         if self.capture:
             self.capture.release()
-        cv2.destroyAllWindows()
+        try:
+            cv2.destroyAllWindows()
+        except cv2.error:
+            # opencv-python-headless では GUI 関数が使えない。
+            pass
 
     def connect(self):
         if self.capture:
@@ -325,50 +404,77 @@ class AtomCam:
         """
         print("# threading version started.")
         frame_count = int(self.capture.get(cv2.CAP_PROP_FRAME_COUNT))
-        self._running = True
-        while(True):
+        while self._running:
             try:
                 ret, frame = self.capture.read()
-                if self.opencl:
-                    frame = cv2.UMat(frame)
                 if ret:
-                    # self.image_queue.put_nowait(frame)
+                    if self.opencl:
+                        frame = cv2.UMat(frame)
                     now = datetime.now()
-                    self.image_queue.put((now, frame))
+                    self._put((now, frame))
                     if self.mp4:
                         current_pos = int(self.capture.get(
                             cv2.CAP_PROP_POS_FRAMES))
                         if current_pos >= frame_count:
                             break
-                else:
-                    self.connect()
-                    time.sleep(5)
-                    continue
-
-                if self._running is False:
+                elif self.mp4:
+                    # 動画ファイルの終端
                     break
+                else:
+                    # ストリームが切れた場合は再接続する。
+                    print("# {} stream lost, reconnecting...".format(
+                        datetime.now().strftime("%Y/%m/%d %H:%M:%S")))
+                    time.sleep(5)
+                    self.connect()
+                    continue
             except Exception as e:
                 print(type(e), file=sys.stderr)
                 print(e, file=sys.stderr)
+                time.sleep(1)
                 continue
+        # 終端を知らせる。
+        self._put((None, None))
+
+    def _put(self, item):
+        """消費側が止まっていてもブロックし続けないように put する。"""
+        while self._running or item[0] is None:
+            try:
+                self.image_queue.put(item, timeout=1)
+                return
+            except queue.Full:
+                if item[0] is None:
+                    return
 
     def dequeue_streaming(self, exposure=1, no_window=False):
         """queueからデータを読み出し流星検知、描画を行う。
         """
         num_frames = int(self.FPS * exposure)
+        last_warn = None
 
         while True:
+            # 処理が追いつかずキューが溜まっている場合は警告する(1分に1回まで)。
+            qsize = self.image_queue.qsize()
+            if not self.mp4 and qsize > self.image_queue.maxsize // 2:
+                now = datetime.now()
+                if last_warn is None or (now - last_warn).seconds >= 60:
+                    print("# warning: processing is falling behind (queue={})".format(qsize))
+                    last_warn = now
+
             img_list = []
             for n in range(num_frames):
                 (t, frame) = self.image_queue.get()
-                key = chr(cv2.waitKey(1) & 0xFF)
-                if key == 'q':
+                if t is None:
+                    # 入力側の終了(動画ファイルの終端など)
+                    if len(img_list) > 2:
+                        self.detect_meteor(img_list)
                     self._running = False
                     return
 
-                if self.mp4 and self.image_queue.empty():
-                    self._running = False
-                    return
+                if not no_window:
+                    key = chr(cv2.waitKey(1) & 0xFF)
+                    if key == 'q':
+                        self._running = False
+                        return
 
                 # exposure time を超えたら終了
                 if len(img_list) == 0:
@@ -376,7 +482,9 @@ class AtomCam:
                     img_list.append(frame)
                 else:
                     dt = t - t0
-                    if dt.seconds < exposure:
+                    # 動画ファイルは読み込み時刻が実時間と無関係なので、フレーム数だけで区切る
+                    # (処理が遅いと時刻で区切られ、バッチが細切れになる)。
+                    if self.mp4 or dt.seconds < exposure:
                         img_list.append(frame)
                     else:
                         break
@@ -403,9 +511,8 @@ class AtomCam:
 
         if len(img_list) > 2:
             # 差分間で比較明合成を取るために最低3フレームが必要。
-            # 画像のコンポジット(単純スタック)
-            diff_img = brightest(diff(img_list, self.mask))
             try:
+                diff_img = diff_brightest(img_list, self.mask)
                 # if True:
                 if now.hour != self.now.hour:
                     # 毎時空の様子を記録する。
@@ -484,25 +591,8 @@ class DetectMeteor():
         self.obs_time = "{}/{:02}/{:02} {}:{}".format(
             self.date.year, self.date.month, self.date.day, self.hour, self.minute)
 
-        if mask:
-            # マスク画像指定の場合
-            self.mask = cv2.imread(mask)
-        else:
-            # 時刻表示部分のマスクを作成
-            if opencl:
-                zero = cv2.UMat((1080, 1920), cv2.CV_8UC3)
-            else:
-                zero = np.zeros((1080, 1920, 3), np.uint8)
-            if self.source == "Subaru":
-                # mask SUBRU/Mauna-Kea timestamp
-                self.mask = cv2.rectangle(
-                    zero, (1660, 980), (1920, 1080), (255, 255, 255), -1)
-            else:
-                # mask ATOM Cam timestamp
-                self.mask = cv2.rectangle(
-                    zero, (1390, 1010), (1920, 1080), (255, 255, 255), -1)
-
-        self.min_length = minLineLength
+        self.mask = make_mask(self.WIDTH, self.HEIGHT, mask, "ATOMCam", opencl)
+        self.min_length = scaled_min_length(minLineLength, self.WIDTH)
 
     def save_movie(self, img_list, pathname):
         """
@@ -557,7 +647,7 @@ class DetectMeteor():
             # print(number, num_frames)
             if number > 2:
                 try:
-                    diff_img = brightest(diff(img_list, self.mask))
+                    diff_img = diff_brightest(img_list, self.mask)
                     if detect(diff_img, self.min_length) is not None:
                         obs_time = "{}:{}".format(
                             self.obs_time, str(count*exposure).zfill(2))
@@ -609,7 +699,8 @@ def detect_meteor(args):
         # 1時間内の一括処理
         for file_path in sorted(Path(data_dir).glob("[0-9][0-9].mp4")):
             print('#', Path(file_path))
-            detecter = DetectMeteor(str(file_path), args.mask)
+            detecter = DetectMeteor(
+                str(file_path), mask=args.mask, minLineLength=args.min_length)
             detecter.meteor(args.exposure, args.output)
 
 
@@ -631,8 +722,9 @@ def streaming_thread(args):
 
     # print(url)
     atom = AtomCam(url, args.output, args.to, args.clock,
-                   args.mask, args.min_length)
+                   args.mask, args.min_length, args.opencl, args.queue)
     if not atom.capture.isOpened():
+        print("# cannot open video source", file=sys.stderr)
         return
 
     now = datetime.now()
@@ -642,15 +734,25 @@ def streaming_thread(args):
     print("# {} start".format(obs_time))
 
     # スレッド版の流星検出
-    t_in = threading.Thread(target=atom.queue_streaming)
+    atom._running = True
+    t_in = threading.Thread(target=atom.queue_streaming, daemon=True)
     t_in.start()
 
     try:
         atom.dequeue_streaming(args.exposure, args.no_window)
     except KeyboardInterrupt:
+        pass
+    except Exception:
+        # 検出側で例外が起きたら、入力スレッドも止めて終了する(黙って固まらない)。
+        # -s 指定時は stderr が捨てられるので stdout に出す。
+        print(traceback.format_exc())
+        atom.stop()
+        t_in.join(timeout=10)
+        sys.exit(1)
+    finally:
         atom.stop()
 
-    t_in.join()
+    t_in.join(timeout=10)
     return
 
 
@@ -679,8 +781,11 @@ if __name__ == '__main__':
                         help='終了時刻(JST) "hhmm" 形式(ex. 0600)')
 
     parser.add_argument('--mask', default=None, help="mask image")
-    parser.add_argument('--min_length', type=int, default=30,
-                        help="minLineLength of HoghLinesP")
+    parser.add_argument('--min_length', type=int, default=None,
+                        help="minLineLength of HoghLinesP (default: 1920幅で30、解像度に比例)")
+
+    parser.add_argument('--queue', type=int, default=200,
+                        help="フレーム待ち行列の上限枚数(メモリ節約用。default: 200)")
 
     parser.add_argument('--opencl',
                         action='store_true', help="Use OpenCL (default: False)")

@@ -1,0 +1,14 @@
+[Unit]
+Description=meteor-detect (Tapo C325WB)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/ClaudeCode/meteor-detect/tapo/run-tapo.sh 0515
+Restart=on-failure
+RestartSec=60
+Nice=5
+
+[Install]
+WantedBy=default.target
