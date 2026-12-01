@@ -298,7 +298,7 @@ kbd{background:#262d36;border:1px solid #3a4350;border-radius:4px;padding:0 4px}
   <b>流星候補ラベル付け</b>
   <select id="night"></select>
   <select id="filter">
-    <option value="meteor">流星候補(未確認)</option><option value="todo">未確認すべて</option><option value="all">すべて</option>
+    <option value="meteor">流星候補(未確認)</option><option value="meteor_all">流星(確認済みも)</option><option value="todo">未確認すべて</option><option value="all">すべて</option>
   </select>
   <span id="title"></span><span id="state"></span>
   <span id="prog"></span>
@@ -347,6 +347,7 @@ async function loadNight() {
 function rebuild() {
   const f = $("filter").value;
   view = f === "meteor" ? items.filter(x => x.by !== "human" && x.label === "meteor")
+       : f === "meteor_all" ? items.filter(x => x.label === "meteor")
        : f === "todo" ? items.filter(x => x.by !== "human") : items.slice();
 }
 function show() {
@@ -378,7 +379,11 @@ async function setLabel(k) {
   show();
 }
 document.addEventListener("keydown", e => {
-  if (e.target.tagName === "SELECT") return;
+  // 欄を選んだ直後は ←→ が欄の切り替えになってしまうので、上下・Enter・Tab 以外はページの操作にする
+  if (e.target.tagName === "SELECT") {
+    if (["ArrowUp", "ArrowDown", "Enter", "Tab"].includes(e.key)) return;
+    e.target.blur();
+  }
   const i = parseInt(e.key, 10);
   if (i >= 1 && i <= LABELS.length) setLabel(LABELS[i - 1][0]);
   else if (e.key === "Enter") setLabel(view[pos] && view[pos].label);
@@ -390,8 +395,8 @@ document.addEventListener("keydown", e => {
   else return;
   e.preventDefault();
 });
-$("night").onchange = loadNight;
-$("filter").onchange = () => { try { localStorage.setItem("filter", $("filter").value); } catch (e) {}
+$("night").onchange = () => { $("night").blur(); loadNight(); };
+$("filter").onchange = () => { $("filter").blur(); try { localStorage.setItem("filter", $("filter").value); } catch (e) {}
   rebuild(); pos = 0; show(); };
 loadNights();
 </script></body></html>
