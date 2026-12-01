@@ -4,6 +4,9 @@
 #     TAPO_RTSP_URL=rtsp://<アカウント>:<パスワード>@192.168.178.224:554/stream1
 #     OPENCV_FFMPEG_CAPTURE_OPTIONS="rtsp_transport;tcp"
 #   使い方: run-tapo.sh [終了時刻hhmm(既定 0515)]
+#   tapo.env で METEOR_EVENT_GAP(連続検出をまとめる秒数、既定5、0で従来どおり)、
+#   METEOR_EVENT_MOVIE_MAX(イベント動画の上限秒数、既定10)、
+#   METEOR_PRE_SECONDS(イベントに入れる検出直前の秒数、既定1、0で無し)も指定できる。
 set -eu
 
 END_TIME="${1:-0515}"
@@ -41,10 +44,17 @@ esac
 OUT_DIR="$OUT_BASE/$(date +%Y%m%d)"
 mkdir -p "$OUT_DIR"
 
+: "${TAPO_RTSP_URL:?TAPO_RTSP_URL が $ENV_FILE にありません}"
+
 cd "$HERE"
+# URL(認証情報入り)は引数で渡さず環境変数で渡す(ps や systemctl status に出さない)。
+# set -a で export 済み。
 exec "$PYTHON" atomcam.py -n -s \
-    -u "$TAPO_RTSP_URL" \
+    --url-env TAPO_RTSP_URL \
     --mask "$HERE/mask_tapo_c325wb.png" \
     --queue "${METEOR_QUEUE:-40}" \
+    --event_gap "${METEOR_EVENT_GAP:-5}" \
+    --event_movie_max "${METEOR_EVENT_MOVIE_MAX:-10}" \
+    --pre_seconds "${METEOR_PRE_SECONDS:-1}" \
     -o "$OUT_DIR" \
     -t "$END_TIME" >> "$OUT_DIR/atomcam.log"

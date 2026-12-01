@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 
 from pathlib import Path
+import collections
 import sys
 import os
 from datetime import datetime, timedelta, timezone
@@ -305,8 +306,16 @@ def detect(img, min_length):
 class AtomCam:
     def __init__(self, video_url=ATOM_CAM_RTSP, output=None, end_time="0600",
                  clock=False, mask=None, minLineLength=30, opencl=False,
-                 queue_size=200):
+                 queue_size=200, event_gap=0, event_movie_max=10,
+                 pre_seconds=0):
         self._running = False
+        # 連続検出を1イベントにまとめる設定(event_gap=0 なら従来どおり毎秒別ファイル)。
+        self.event_gap = event_gap
+        self.event_movie_max = event_movie_max
+        self.event = None
+        # イベント開始時に動画の先頭へ入れる直前の秒(バッチ)。
+        # 2560x1440 では1秒あたり約220MB のメモリを使う。
+        self.pre_batches = collections.deque(maxlen=max(pre_seconds, 0))
         # video device url or movie file path
         self.capture = None
         self.source = None
@@ -450,6 +459,11 @@ class AtomCam:
         """
         num_frames = int(self.FPS * exposure)
         last_warn = None
+        # 前のバッチを時刻で打ち切ったときのフレーム(捨てずに次のバッチの先頭にする)
+        carry = None
+        # 動画ファイルは読み込み時刻が実時間と無関係なので、フレーム番号から時刻を作る。
+        mp4_start = datetime.now()
+        mp4_frames = 0
 
         while True:
             # 処理が追いつかずキューが溜まっている場合は警告する(1分に1回まで)。
@@ -462,13 +476,21 @@ class AtomCam:
 
             img_list = []
             for n in range(num_frames):
-                (t, frame) = self.image_queue.get()
+                if carry is not None:
+                    (t, frame), carry = carry, None
+                else:
+                    (t, frame) = self.image_queue.get()
                 if t is None:
                     # 入力側の終了(動画ファイルの終端など)
                     if len(img_list) > 2:
-                        self.detect_meteor(img_list)
+                        self.composite_img = brightest(img_list)
+                        self.detect_meteor(img_list, t0)
+                    self.close_event()
                     self._running = False
                     return
+                if self.mp4:
+                    t = mp4_start + timedelta(seconds=mp4_frames / self.FPS)
+                    mp4_frames += 1
 
                 if not no_window:
                     key = chr(cv2.waitKey(1) & 0xFF)
@@ -487,25 +509,90 @@ class AtomCam:
                     if self.mp4 or dt.seconds < exposure:
                         img_list.append(frame)
                     else:
+                        # このフレームは次のバッチの先頭にする。
+                        carry = (t, frame)
                         break
 
             if len(img_list) > 2:
                 self.composite_img = brightest(img_list)
                 if not no_window:
                     cv2.imshow('{}'.format(self.source), self.composite_img)
-                self.detect_meteor(img_list)
+                self.detect_meteor(img_list, t0)
 
             # ストリーミングの場合、終了時刻を過ぎたなら終了。
             now = datetime.now()
             if not self.mp4 and now > self.end_time:
+                self.close_event()
                 print("# end of observation at ", now)
                 self._running = False
                 return
 
-    def detect_meteor(self, img_list):
-        """img_listで与えられた画像のリストから流星(移動天体)を検出する。
+    def close_event(self):
+        """進行中のイベントを閉じ、イベント全体の比較明合成画像を書き出す。"""
+        ev = self.event
+        if ev is None:
+            return
+        self.event = None
+        if ev["video"] is not None:
+            ev["video"].release()
+        cv2.imwrite(str(Path(self.output_dir, ev["name"] + ".jpg")),
+                    ev["composite"])
+        duration = (ev["last"] - ev["start"]).total_seconds() + 1
+        print("# event {}: {} detections in {:.0f}s".format(
+            ev["name"], ev["count"], duration))
+
+    def handle_detection(self, img_list, t0, detected):
+        """検出結果をイベントにまとめて保存する(event_gap > 0 のとき)。
+
+        最後の検出から event_gap 秒以内の検出は同じイベントとし、
+        jpg はイベント全体の比較明合成1枚、mp4 は検出した秒だけを
+        event_movie_max 秒まで1本につなげる。
         """
-        now = datetime.now()
+        ev = self.event
+        if ev is not None and (t0 - ev["last"]).total_seconds() > self.event_gap:
+            self.close_event()
+            ev = None
+        if not detected:
+            # 検出がなかった秒は、次のイベントの「直前の映像」として取っておく。
+            self.pre_batches.append((img_list, self.composite_img))
+            return
+
+        if ev is None:
+            name = t0.strftime("%Y%m%d%H%M%S")
+            print('{} A possible meteor was detected.'.format(
+                t0.strftime("%Y/%m/%d %H:%M:%S")))
+            size = (self.WIDTH, self.HEIGHT)
+            fourcc = cv2.VideoWriter_fourcc('m', 'p', '4', 'v')
+            video = cv2.VideoWriter(
+                str(Path(self.output_dir, "movie-" + name + ".mp4")),
+                fourcc, self.FPS, size)
+            ev = self.event = dict(name=name, start=t0, last=t0, count=0,
+                                   composite=self.composite_img, video=video,
+                                   movie_secs=0)
+            # 直前の秒(流星の出現の瞬間が入っていることがある)を先頭に入れる。
+            # jpg の合成にも含める。
+            for pre_list, pre_comp in self.pre_batches:
+                for img in pre_list:
+                    video.write(img)
+                ev["composite"] = cv2.max(ev["composite"], pre_comp)
+            self.pre_batches.clear()
+        else:
+            ev["composite"] = cv2.max(ev["composite"], self.composite_img)
+            ev["last"] = t0
+
+        ev["count"] += 1
+        if ev["movie_secs"] < self.event_movie_max:
+            for img in img_list:
+                ev["video"].write(img)
+            ev["movie_secs"] += 1
+
+    def detect_meteor(self, img_list, t0=None):
+        """img_listで与えられた画像のリストから流星(移動天体)を検出する。
+
+        t0: バッチ先頭フレームの時刻(ファイル名に使う)。処理が遅れても
+            実際に写った時刻になるよう、処理時の時刻ではなくこちらを使う。
+        """
+        now = t0 if t0 is not None else datetime.now()
         obs_time = "{:04}/{:02}/{:02} {:02}:{:02}:{:02}".format(
             now.year, now.month, now.day, now.hour, now.minute, now.second)
 
@@ -525,7 +612,9 @@ class AtomCam:
                     self.now = now
 
                 detected = detect(diff_img, self.min_length)
-                if detected is not None:
+                if self.event_gap > 0:
+                    self.handle_detection(img_list, now, detected is not None)
+                elif detected is not None:
                     '''
                     for meteor_candidate in detected:
                         print('{} {} A possible meteor was detected.'.format(obs_time, meteor_candidate))
@@ -722,7 +811,8 @@ def streaming_thread(args):
 
     # print(url)
     atom = AtomCam(url, args.output, args.to, args.clock,
-                   args.mask, args.min_length, args.opencl, args.queue)
+                   args.mask, args.min_length, args.opencl, args.queue,
+                   args.event_gap, args.event_movie_max, args.pre_seconds)
     if not atom.capture.isOpened():
         print("# cannot open video source", file=sys.stderr)
         return
@@ -762,6 +852,8 @@ if __name__ == '__main__':
     # ストリーミングモードのオプション
     parser.add_argument('-u', '--url', default=None,
                         help='RTSPのURL、または動画(MP4)ファイル')
+    parser.add_argument('--url-env', default=None, metavar='VAR',
+                        help='URL を環境変数 VAR から読む(認証情報入りの URL を ps 等に出さないため)')
     parser.add_argument('-n', '--no_window', action='store_true', help='画面非表示')
 
     # 以下はATOM Cam形式のディレクトリからデータを読む場合のオプション
@@ -787,6 +879,15 @@ if __name__ == '__main__':
     parser.add_argument('--queue', type=int, default=200,
                         help="フレーム待ち行列の上限枚数(メモリ節約用。default: 200)")
 
+    parser.add_argument('--event_gap', type=int, default=0,
+                        help="この秒数以内の連続検出を1イベントにまとめる(jpg/mp4 各1つ)。"
+                             "0 なら従来どおり毎秒別ファイル (default: 0)")
+    parser.add_argument('--event_movie_max', type=int, default=10,
+                        help="イベントの mp4 に入れる検出秒数の上限 (default: 10)")
+    parser.add_argument('--pre_seconds', type=int, default=0,
+                        help="イベントの mp4/jpg に検出直前の秒数分の映像も入れる"
+                             "(--event_gap 指定時のみ。1秒あたり約220MB@2560x1440 のメモリを使う。default: 0)")
+
     parser.add_argument('--opencl',
                         action='store_true', help="Use OpenCL (default: False)")
 
@@ -808,6 +909,13 @@ if __name__ == '__main__':
         '-c', '--clock', action='store_true', help='カメラの時刻チェック(atomcam_tools必要)')
 
     args = parser.parse_args()
+
+    if args.url_env:
+        if args.url:
+            parser.error("-u と --url-env は同時に指定できません")
+        args.url = os.environ.get(args.url_env)
+        if not args.url:
+            parser.error("環境変数 {} が未設定か空です".format(args.url_env))
 
     if args.suppress_warning:
         # stderrを dev/null に出力する。
