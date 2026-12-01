@@ -50,8 +50,10 @@ chmod 600 "$ENV_DIR/tapo.env"
 
 echo "== systemd ユーザーユニット"
 mkdir -p "$UNIT_DIR"
-sed "s#%h/ClaudeCode/meteor-detect#$HERE#" "$HERE/tapo/meteor-tapo.service" > "$UNIT_DIR/meteor-tapo.service"
-cp "$HERE/tapo/meteor-tapo.timer" "$UNIT_DIR/meteor-tapo.timer"
+for u in meteor-tapo.service meteor-tapo.timer meteor-autolabel.service meteor-autolabel.timer \
+         meteor-label.service; do
+    sed "s#%h/ClaudeCode/meteor-detect#$HERE#" "$HERE/tapo/$u" > "$UNIT_DIR/$u"
+done
 systemctl --user daemon-reload
 chmod +x "$HERE/tapo/run-tapo.sh" "$HERE/tapo/bench.sh"
 
@@ -60,6 +62,6 @@ cat <<EOF
 準備できました。次の順で進めてください。
   1. 認証情報を確認:    vi $ENV_DIR/tapo.env
   2. 処理速度を確認:    $HERE/tapo/bench.sh clip.mp4
-  3. 毎晩の自動起動:    systemctl --user enable --now meteor-tapo.timer
+  3. 毎晩の自動起動:    systemctl --user enable --now meteor-tapo.timer meteor-autolabel.timer meteor-label.service
   4. ログインしていなくても動かす: sudo loginctl enable-linger $USER
 EOF

@@ -1,0 +1,14 @@
+[Unit]
+Description=meteor-detect: ラベル付けページ (port 8000)
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/meteor-detect/tapo.env
+ExecStart=%h/meteor-venv/bin/python %h/ClaudeCode/meteor-detect/tapo/label_server.py
+Restart=on-failure
+RestartSec=30
+Nice=10
+
+[Install]
+WantedBy=default.target

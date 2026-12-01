@@ -1,0 +1,10 @@
+[Unit]
+Description=meteor-detect: 観測終了後に自動仕分け
+
+[Timer]
+# 観測(〜05:15)の終了後
+OnCalendar=*-*-* 05:30
+Persistent=true
+
+[Install]
+WantedBy=timers.target

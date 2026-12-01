@@ -101,3 +101,8 @@ systemctl --user status meteor-tapo.service
 フレームの待ち行列は `run-tapo.sh` で40枚(stream1 で約440MB、2秒分)に制限しています(`bench.sh` は20枚)。
 処理が追いついていれば待ち行列はほぼ空なので、実際の使用量は stream1 で約0.7GB、stream2 で約0.25GB です。
 2GB の Pi で苦しいときは `tapo.env` に `METEOR_QUEUE=20` のように書くと減らせます。
+
+## 自動仕分けとラベル付けページ
+
+- `meteor-autolabel.timer`: 毎朝 05:30 に `tapo/auto_label.py` で最新の夜の候補を仮仕分けし、`labels.csv` に by=auto で書く(流星 / 飛行機 / 虫 / その他)。人が付けたラベルは変えない。手動なら `~/meteor-venv/bin/python tapo/auto_label.py /mnt/meteor/YYYYMMDD`
+- `meteor-label.service`: ラベル付けページ `http://<Pi のホスト名>:8000/`(常駐、LAN 内専用・認証なし)

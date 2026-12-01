@@ -1,0 +1,9 @@
+[Unit]
+Description=meteor-detect: 最新の夜の候補を自動で仮仕分け
+After=meteor-tapo.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=-%h/.config/meteor-detect/tapo.env
+ExecStart=%h/meteor-venv/bin/python %h/ClaudeCode/meteor-detect/tapo/auto_label.py
+Nice=10
