@@ -9,7 +9,10 @@
 - ラベルは <root>/YYYYMMDD/labels.csv に保存(name,label,by,…)。by=human が人の確認済み、
   by=auto は自動の仮ラベル(画面では「候補」として表示)
 - 表示用の縮小画像・切り出し画像・H.264 動画は <root>/YYYYMMDD/.label/ にキャッシュする
-- 認証はないので、家の LAN の中だけで使うこと。書き込むのは labels.csv と .label/ だけ
+- 「合成画像」から、流星と仕分けた候補を1枚に重ねた画像(stack_meteors.py)を作って見られる。
+  <root>/YYYYMMDD/meteors-YYYYMMDD[-auto][-time].jpg に保存する
+- 認証はないので、家の LAN の中だけで使うこと。
+  書き込むのは labels.csv と .label/ と meteors-*.jpg だけ
 """
 import argparse
 import csv
@@ -28,6 +31,8 @@ import cv2
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 import atomcam  # noqa: E402
+sys.path.insert(0, str(REPO / "tapo"))
+import stack_meteors  # noqa: E402
 
 LABELS = [("meteor", "流星"), ("aircraft", "飛行機"), ("insect", "虫"),
           ("spider", "蜘蛛の糸"), ("other", "その他(雲・月・光など)")]
@@ -38,6 +43,7 @@ OLD_LABELS = {"meteor_likely": "meteor", "meteor_possible": "meteor",
 NIGHT_RE = re.compile(r"^\d{8}$")
 NAME_RE = re.compile(r"^\d{14}$")
 MEDIA = {"full.jpg": "image/jpeg", "crop.jpg": "image/jpeg", "crop.mp4": "video/mp4"}
+STACK_RE = re.compile(r"^meteors-\d{8}(-auto)?(-time)?\.jpg$")
 
 ROOT = None
 MASK = None
@@ -178,6 +184,59 @@ def prepare(night, name):
         return cache
 
 
+# ---------------------------------------------------------------- 合成画像
+
+_stack_lock = threading.Lock()
+_stack_job = {}   # 実行中・直前のジョブ(同時に1つだけ)
+
+
+def observing():
+    """夜間の検出(meteor-tapo.service)が動いているか。"""
+    try:
+        r = subprocess.run(["systemctl", "--user", "is-active", "meteor-tapo.service"],
+                           capture_output=True, text=True, timeout=5)
+        return r.stdout.strip() == "active"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def stack_files(night):
+    d = night_dir(night)
+    out = []
+    for p in sorted(d.glob("meteors-*.jpg")):
+        if STACK_RE.match(p.name):
+            st = p.stat()
+            out.append(dict(name=p.name, mtime=int(st.st_mtime), size=st.st_size))
+    return out
+
+
+def start_stack(night, include_auto, annotate):
+    d = night_dir(night)
+    with _stack_lock:
+        if _stack_job.get("state") == "running":
+            return False
+        _stack_job.clear()
+        _stack_job.update(night=night, state="running", i=0, n=0, msg="準備中",
+                          include_auto=include_auto, annotate=annotate)
+
+    def progress(i, n):
+        _stack_job.update(i=i, n=n, msg="{}/{} 件目".format(i, n))
+
+    def run():
+        try:
+            used, total, dst = stack_meteors.stack(
+                d, include_auto, annotate, MASK, progress=progress)
+            _stack_job.update(state="done", file=dst.name,
+                              msg="{}/{} 件を重ねました".format(used, total))
+        except ValueError as e:
+            _stack_job.update(state="error", msg=str(e))
+        except Exception as e:  # noqa: BLE001
+            _stack_job.update(state="error", msg="失敗しました: {}".format(e))
+
+    threading.Thread(target=run, daemon=True).start()
+    return True
+
+
 # ---------------------------------------------------------------- HTTP
 
 class Handler(BaseHTTPRequestHandler):
@@ -192,7 +251,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def send_file(self, path, ctype):
+    def send_file(self, path, ctype, cache=True):
         size = path.stat().st_size
         start, end = 0, size - 1
         rng = self.headers.get("Range")
@@ -212,7 +271,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(length))
         self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Cache-Control", "max-age=3600")
+        self.send_header("Cache-Control", "max-age=3600" if cache else "no-cache")
         self.end_headers()
         with open(path, "rb") as f:
             f.seek(start)
@@ -242,6 +301,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json([dict(name=n, label=labels.get(n, {}).get("label", ""),
                                      by=labels.get(n, {}).get("by", ""))
                                 for n in candidates(parts[2])])
+            elif len(parts) == 3 and parts[:2] == ["api", "stack"]:
+                files = stack_files(parts[2])
+                job = dict(_stack_job) if _stack_job.get("night") == parts[2] else {}
+                self.send_json(dict(files=files, job=job, observing=observing(),
+                                    busy=_stack_job.get("state") == "running"))
+            elif len(parts) == 3 and parts[0] == "stack" and STACK_RE.match(parts[2]):
+                path = night_dir(parts[1]) / parts[2]
+                if not path.exists():
+                    raise ValueError("no such file")
+                self.send_file(path, "image/jpeg", cache=False)
             elif len(parts) == 4 and parts[0] == "media" and parts[3] in MEDIA:
                 cache = prepare(parts[1], parts[2])
                 self.send_file(cache / parts[3], MEDIA[parts[3]])
@@ -254,10 +323,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
-            if self.path != "/api/label":
+            if self.path not in ("/api/label", "/api/stack"):
                 return self.send_json({"error": "not found"}, 404)
             n = int(self.headers.get("Content-Length", "0"))
             req = json.loads(self.rfile.read(min(n, 10000)))
+            if self.path == "/api/stack":
+                night_dir(req.get("night"))
+                ok = start_stack(req.get("night"), bool(req.get("include_auto")),
+                                 bool(req.get("annotate")))
+                return self.send_json({"ok": ok} if ok else {"error": "busy"}, 200 if ok else 409)
             night, name, label = req.get("night"), req.get("name"), req.get("label")
             if label not in LABEL_KEYS or not NAME_RE.match(name or "") \
                     or name not in candidates(night):
@@ -293,6 +367,15 @@ video{max-height:46vh;object-fit:contain}
 #labels button.cur{background:var(--ok);color:#06150d;border-color:var(--ok)}
 #help{color:var(--dim);font-size:12px}
 kbd{background:#262d36;border:1px solid #3a4350;border-radius:4px;padding:0 4px}
+#stackbtn{margin-left:auto}
+dialog{background:var(--panel);color:var(--fg);border:1px solid #3a4350;border-radius:10px;
+  width:min(1100px,calc(100vw - 32px));max-height:calc(100vh - 32px);padding:16px}
+dialog::backdrop{background:rgba(0,0,0,.6)}
+dialog h2{margin:0 0 8px;font-size:16px}
+.row{display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin:8px 0}
+#stmsg{color:var(--dim)} #stmsg.warn{color:#ffb454} #stmsg.err{color:#ff6b6b}
+#stfiles a{color:var(--acc);margin-right:16px}
+#stimg{margin-top:8px}
 </style></head><body>
 <header>
   <b>流星候補ラベル付け</b>
@@ -302,7 +385,20 @@ kbd{background:#262d36;border:1px solid #3a4350;border-radius:4px;padding:0 4px}
   </select>
   <span id="title"></span><span id="state"></span>
   <span id="prog"></span>
+  <button id="stackbtn">合成画像</button>
 </header>
+<dialog id="stackdlg">
+  <h2>流星の合成画像 <span id="stnight"></span></h2>
+  <div class="row">
+    <label><input type="checkbox" id="stauto"> 未確認の流星候補(自動の仕分け)も入れる</label>
+    <label><input type="checkbox" id="sttime"> 各流星の横に時刻を入れる</label>
+    <button id="stgo">作成</button>
+    <button id="stclose">閉じる</button>
+  </div>
+  <div id="stmsg"></div>
+  <div id="stfiles" class="row"></div>
+  <a id="stlink" target="_blank"><img id="stimg" alt=""></a>
+</dialog>
 <main>
   <div>
     <div class="box"><h3>全体(イベントの比較明合成)</h3><img id="full" alt=""></div>
@@ -379,6 +475,7 @@ async function setLabel(k) {
   show();
 }
 document.addEventListener("keydown", e => {
+  if ($("stackdlg").open) return;
   // 欄を選んだ直後は ←→ が欄の切り替えになってしまうので、上下・Enter・Tab 以外はページの操作にする
   if (e.target.tagName === "SELECT") {
     if (["ArrowUp", "ArrowDown", "Enter", "Tab"].includes(e.key)) return;
@@ -395,6 +492,45 @@ document.addEventListener("keydown", e => {
   else return;
   e.preventDefault();
 });
+// ---- 合成画像
+let stTimer = null, stShown = "";
+async function stRefresh() {
+  const r = await (await fetch(`/api/stack/${night}`)).json();
+  const j = r.job || {}, msg = $("stmsg");
+  msg.className = "";
+  if (j.state === "running") { msg.textContent = `作成中… ${j.msg}`; }
+  else if (j.state === "error") { msg.textContent = j.msg; msg.className = "err"; }
+  else if (j.state === "done") { msg.textContent = j.msg; }
+  else if (r.busy) { msg.textContent = "別の夜の合成画像を作成中です"; }
+  else if (r.observing) { msg.textContent = "観測中です。作成すると検出が遅れることがあります(数分かかります)"; msg.className = "warn"; }
+  else { msg.textContent = r.files.length ? "" : "まだ作っていません"; }
+  $("stgo").disabled = r.busy;
+  $("stfiles").innerHTML = r.files.map(f => {
+    const t = new Date(f.mtime * 1000).toLocaleString("ja-JP", {month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"});
+    const kind = (f.name.includes("-auto") ? "未確認も含む" : "確認済みのみ") + (f.name.includes("-time") ? "・時刻あり" : "");
+    return `<a href="/stack/${night}/${f.name}?t=${f.mtime}" data-n="${f.name}" data-t="${f.mtime}">${kind}(${t})</a>`;
+  }).join("");
+  $("stfiles").querySelectorAll("a").forEach(a => a.onclick = e => { e.preventDefault(); stShow(a.dataset.n, a.dataset.t); });
+  const want = j.state === "done" && j.file ? j.file : (stShown || (r.files[0] && r.files[0].name));
+  const f = r.files.find(x => x.name === want);
+  if (f) stShow(f.name, f.mtime); else { $("stimg").removeAttribute("src"); $("stlink").removeAttribute("href"); }
+  clearTimeout(stTimer);
+  if ($("stackdlg").open && r.busy) stTimer = setTimeout(stRefresh, 2000);
+}
+function stShow(name, t) {
+  const url = `/stack/${night}/${name}?t=${t}`;
+  stShown = name;
+  if ($("stimg").getAttribute("src") !== url) { $("stimg").src = url; $("stlink").href = url; }
+}
+$("stackbtn").onclick = () => { $("stnight").textContent = night; stShown = ""; $("stackdlg").showModal(); stRefresh(); };
+$("stclose").onclick = () => $("stackdlg").close();
+$("stackdlg").addEventListener("close", () => clearTimeout(stTimer));
+$("stgo").onclick = async () => {
+  const r = await fetch("/api/stack", {method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({night, include_auto: $("stauto").checked, annotate: $("sttime").checked})});
+  if (!r.ok) { $("stmsg").textContent = "作成中のものがあります"; return; }
+  stShown = ""; stRefresh();
+};
 $("night").onchange = () => { $("night").blur(); loadNight(); };
 $("filter").onchange = () => { $("filter").blur(); try { localStorage.setItem("filter", $("filter").value); } catch (e) {}
   rebuild(); pos = 0; show(); };

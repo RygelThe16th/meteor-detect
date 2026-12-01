@@ -3,7 +3,8 @@
 
 使い方:
     ~/meteor-venv/bin/python tapo/stack_meteors.py /mnt/meteor/20261129 [--include-auto] [--annotate]
-    → <夜のフォルダ>/meteors-20261129.jpg
+    → <夜のフォルダ>/meteors-20261129[-auto][-time].jpg
+    (ラベル付けページの「合成画像」ボタンからも作れる)
 
 - labels.csv で label=meteor かつ人が確認した(by=human)候補を使う
   (--include-auto なら自動の仕分けのまま確認していないものも入れる)
@@ -67,24 +68,28 @@ def meteor_mask(night, name, mask_file):
     return soft, (int(min(xs[i] + 12, w - 130)), int(max(ys[i], 110)))
 
 
-def main():
-    ap = argparse.ArgumentParser(description="流星と仕分けた候補を1枚に重ねる")
-    ap.add_argument("night", help="夜のフォルダ(例 /mnt/meteor/20261129)")
-    ap.add_argument("--include-auto", action="store_true",
-                    help="自動の仕分けのまま確認していない流星も入れる(既定は人が確認したものだけ)")
-    ap.add_argument("--annotate", action="store_true", help="各流星の横に時刻を入れる")
-    ap.add_argument("--mask", default=str(REPO / "mask_tapo_c325wb.png"))
-    ap.add_argument("-o", "--output", help="出力ファイル(既定 <夜>/meteors-<夜>.jpg)")
-    a = ap.parse_args()
+def output_name(night_name, include_auto=False, annotate=False):
+    """既定の出力ファイル名(確認済みのみ / 自動も含む、時刻あり/なしで分ける)。"""
+    return "meteors-{}{}{}.jpg".format(night_name, "-auto" if include_auto else "",
+                                       "-time" if annotate else "")
 
-    night = Path(a.night)
-    with open(night / "labels.csv", newline="") as f:
-        rows = [r for r in csv.DictReader(f) if r.get("label") == "meteor"
-                and (a.include_auto or r.get("by") == "human")]
+
+def stack(night, include_auto=False, annotate=False, mask_file=None, output=None,
+          progress=None):
+    """流星を1枚に重ねて保存し、(重ねた件数, 対象の件数, 出力パス) を返す。
+    対象がなければ ValueError。progress(i, n) で進み具合を知らせる。"""
+    night = Path(night)
+    mask_file = mask_file or str(REPO / "mask_tapo_c325wb.png")
+    labels = night / "labels.csv"
+    rows = []
+    if labels.exists():
+        with open(labels, newline="") as f:
+            rows = [r for r in csv.DictReader(f) if r.get("label") == "meteor"
+                    and (include_auto or r.get("by") == "human")]
     names = sorted(r["name"] for r in rows if (night / f"{r['name']}.jpg").exists())
     if not names:
-        sys.exit("確認済みの流星がありません(自動の仕分けも入れるなら --include-auto)"
-                 if not a.include_auto else "流星に仕分けた候補がありません")
+        raise ValueError("流星に仕分けた候補がありません" if include_auto else
+                         "確認済みの流星がありません(自動の仕分けも入れるなら --include-auto)")
 
     imgs = {n: cv2.imread(str(night / f"{n}.jpg")) for n in names}
     sample = [imgs[n] for n in names[:: max(1, len(names) // 15)]]
@@ -92,31 +97,53 @@ def main():
     out = base.copy()
     used = 0
     notes = []
-    for n in names:
-        soft, pos = meteor_mask(night, n, a.mask)
+    for i, n in enumerate(names):
+        if progress:
+            progress(i, len(names))
+        soft, pos = meteor_mask(night, n, mask_file)
         if soft is None:
             print(f"# {n}: 線が取れないので飛ばします")
             continue
-        img = imgs[n].astype(np.float32)
+        img = imgs.pop(n).astype(np.float32)
         lighter = np.maximum(out, img)
         out = out * (1 - soft[..., None]) + lighter * soft[..., None]
         used += 1
         notes.append((f"{n[8:10]}:{n[10:12]}:{n[12:14]}", pos))
-    dst = Path(a.output) if a.output else night / f"meteors-{night.name}.jpg"
+    dst = Path(output) if output else night / output_name(night.name, include_auto, annotate)
     out = np.clip(out, 0, 255).astype(np.uint8)
     # カメラの日時表示(マスク部分)は何枚分も重なって崩れるので消し、夜の日付と件数を書く
     h, w = out.shape[:2]
-    m = atomcam.make_mask(w, h, a.mask)
+    m = atomcam.make_mask(w, h, mask_file)
     if m is not None:
         out[m[..., 0] > 0] = 0
     d = night.name
     cv2.putText(out, f"{d[:4]}-{d[4:6]}-{d[6:]} night  meteors: {used}", (20, 60),
                 cv2.FONT_HERSHEY_SIMPLEX, 1.6, (255, 255, 255), 3, cv2.LINE_AA)
-    if a.annotate:
+    if annotate:
         for text, pos in notes:
             cv2.putText(out, text, pos, cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 200, 255), 2, cv2.LINE_AA)
-    cv2.imwrite(str(dst), out, [cv2.IMWRITE_JPEG_QUALITY, 92])
-    print(f"{used}/{len(names)} 件を重ねました → {dst}")
+    tmp = dst.with_name(dst.stem + ".tmp.jpg")
+    cv2.imwrite(str(tmp), out, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    tmp.replace(dst)
+    if progress:
+        progress(len(names), len(names))
+    return used, len(names), dst
+
+
+def main():
+    ap = argparse.ArgumentParser(description="流星と仕分けた候補を1枚に重ねる")
+    ap.add_argument("night", help="夜のフォルダ(例 /mnt/meteor/20261129)")
+    ap.add_argument("--include-auto", action="store_true",
+                    help="自動の仕分けのまま確認していない流星も入れる(既定は人が確認したものだけ)")
+    ap.add_argument("--annotate", action="store_true", help="各流星の横に時刻を入れる")
+    ap.add_argument("--mask", default=str(REPO / "mask_tapo_c325wb.png"))
+    ap.add_argument("-o", "--output", help="出力ファイル(既定 <夜>/meteors-<夜>[-auto][-time].jpg)")
+    a = ap.parse_args()
+    try:
+        used, total, dst = stack(a.night, a.include_auto, a.annotate, a.mask, a.output)
+    except ValueError as e:
+        sys.exit(str(e))
+    print(f"{used}/{total} 件を重ねました → {dst}")
 
 
 if __name__ == "__main__":
