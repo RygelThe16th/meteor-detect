@@ -28,7 +28,8 @@ EVENT_RE = re.compile(r"^# event (\d{14}): (\d+) detections in (\d+)s")
 SCALE = 2          # 縮小率(2560x1440 → 1280x720 で解析)
 MAX_FRAMES = 240   # 1候補で読む最大フレーム数
 FEATURES = ["n_track", "span", "speed", "speed_cv", "resid", "width", "area",
-            "first", "last", "nframes", "path"]
+            "first", "last", "nframes", "path", "max_thick", "thick_frames", "big_frac", "seg_thick", "thick_in_seg"]
+THICK = 60         # これより太い(px、元の解像度)塊はレンズのすぐ前のもの(明るい流星は 50 前後)
 
 
 def read_frames(path, mask):
@@ -50,8 +51,10 @@ def read_frames(path, mask):
 
 
 def track(frames):
-    """各フレームで「前のフレームより明るくなった最大の塊」を探して軌跡を返す。"""
+    """各フレームで「前のフレームより明るくなった最大の塊」を探して軌跡を返す。
+    あわせて、フレームごとの一番太い塊の太さ(px、縮小後)と面積の割合を返す。"""
     pts = []
+    thick = []
     for i in range(1, len(frames)):
         d = frames[i] - frames[i - 1]
         np.clip(d, 0, 255, out=d)
@@ -62,6 +65,12 @@ def track(frames):
         n, lab, st, cen = cv2.connectedComponentsWithStats(bw, connectivity=8)
         if n <= 1:
             continue
+        # 太さ = 塊の内側の点から縁までの距離の最大 × 2(細い線は小さく、ぼけた帯は大きい)
+        big = 1 + int(np.argmax(st[1:, cv2.CC_STAT_AREA]))
+        dist = cv2.distanceTransform(bw, cv2.DIST_L2, 3)
+        if st[big, cv2.CC_STAT_AREA] >= 50:
+            thick.append((2.0 * float(dist[lab == big].max()), i,
+                          st[big, cv2.CC_STAT_AREA] / float(bw.size)))
         # 面積×明るさが最大の塊
         best, score = 0, 0
         for k in range(1, n):
@@ -76,17 +85,24 @@ def track(frames):
         a = int(st[best, cv2.CC_STAT_AREA])
         w = st[best, cv2.CC_STAT_WIDTH]
         h = st[best, cv2.CC_STAT_HEIGHT]
-        pts.append((i, float(cen[best][0]), float(cen[best][1]), a, max(w, h)))
-    return pts
+        pts.append((i, float(cen[best][0]), float(cen[best][1]), a, max(w, h),
+                    2.0 * float(dist[lab == best].max())))
+    return pts, thick
 
 
 def features(movie, mask):
     frames = read_frames(movie, mask)
     f = dict(nframes=len(frames), n_track=0, span=0, speed=0, speed_cv=0, resid=0,
-             width=0, area=0, first=-1, last=-1, path=0)
+             width=0, area=0, first=-1, last=-1, path=0, max_thick=0, thick_frames=0, big_frac=0,
+             seg_thick=0, thick_in_seg=0)
     if len(frames) < 3:
         return f
-    pts = track(frames)
+    pts, thick = track(frames)
+    if thick:
+        t = np.array(thick)
+        f["max_thick"] = float(t[:, 0].max()) * SCALE
+        f["thick_frames"] = int((t[:, 0] * SCALE >= THICK).sum())
+        f["big_frac"] = float(t[:, 2].max())
     if len(pts) < 2:
         f["n_track"] = len(pts)
         return f
@@ -103,6 +119,10 @@ def features(movie, mask):
     seg = max(segs, key=len)
     a = np.array(seg, dtype=float)
     fr, xs, ys, area, ext = a[:, 0], a[:, 1], a[:, 2], a[:, 3], a[:, 4]
+    f["seg_thick"] = float(a[:, 5].max()) * SCALE   # 追跡した物体そのものの太さ
+    # 追跡した物体が動いている間(前後2フレーム含む)に太い塊が写ったフレーム数
+    f["thick_in_seg"] = sum(1 for tk, i, _ in thick
+                            if tk * SCALE >= THICK and fr[0] - 2 <= i <= fr[-1] + 2)
     f["n_track"] = len(seg)
     f["first"], f["last"] = int(fr[0]), int(fr[-1])
     f["span"] = int(fr[-1] - fr[0] + 1)
@@ -135,6 +155,15 @@ def read_events(night):
 def classify(name, f, ev):
     """(label, 理由) を返す。"""
     ndet, secs = ev if ev else (1, 1)
+    if f["big_frac"] > 0.25:
+        return "other", "large area (light/cloud)"
+    # 太くぼけた帯: レンズのすぐ前を飛んだ虫など。1〜3 フレームだけなら虫、
+    # 長く写るものは糸・枝・雲などとして「その他」。
+    # (流星と同時に別の場所でぼけた物が写ると、流星もこちらに入る。まれなので許容)
+    if f["max_thick"] >= THICK:
+        if 0 < f["thick_frames"] <= 3:
+            return "insect", "thick blur, near lens"
+        return "other", "thick, persistent"
     if f["n_track"] < 2:
         return "other", "no track"
     speed, span, resid = f["speed"], f["span"], f["resid"]
@@ -214,7 +243,8 @@ def main():
     if fpath.exists():
         with open(fpath, newline="") as fh:
             for r in csv.DictReader(fh):
-                feats[r["name"]] = {k: float(r[k]) for k in FEATURES}
+                if all(k in r for k in FEATURES):   # 項目が増えた古いキャッシュは作り直す
+                    feats[r["name"]] = {k: float(r[k]) for k in FEATURES}
     new = [n for n in names if n not in feats]
     for i, n in enumerate(new):
         movie = night / ("movie-" + n + ".mp4")

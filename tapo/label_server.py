@@ -7,7 +7,8 @@
 
 - 夜ごとのフォルダ(<root>/YYYYMMDD/)の候補 YYYYMMDDhhmmss.jpg / movie-*.mp4 を1件ずつ表示する
 - ラベルは <root>/YYYYMMDD/labels.csv に保存(name,label,by,…)。by=human が人の確認済み、
-  by=auto は自動の仮ラベル(画面では「候補」として表示)
+  by=auto は自動の仮ラベル(画面では「候補」として表示)。
+  「要確認」(review)は後で見直すための印(人が付ける。学習や合成画像には使わない)
 - 表示用の縮小画像・切り出し画像・H.264 動画は <root>/YYYYMMDD/.label/ にキャッシュする
 - 「合成画像」から、流星と仕分けた候補を1枚に重ねた画像(stack_meteors.py)を作って見られる。
   <root>/YYYYMMDD/meteors-YYYYMMDD[-auto][-time].jpg に保存する
@@ -35,7 +36,8 @@ sys.path.insert(0, str(REPO / "tapo"))
 import stack_meteors  # noqa: E402
 
 LABELS = [("meteor", "流星"), ("aircraft", "飛行機"), ("insect", "虫"),
-          ("spider", "蜘蛛の糸"), ("other", "その他(雲・月・光など)")]
+          ("spider", "蜘蛛の糸"), ("other", "その他(雲・月・光など)"),
+          ("review", "要確認")]
 LABEL_KEYS = {k for k, _ in LABELS}
 # 12/1 に作った自動仕分けのラベル名 → 新しいラベル名
 OLD_LABELS = {"meteor_likely": "meteor", "meteor_possible": "meteor",
@@ -293,7 +295,8 @@ class Handler(BaseHTTPRequestHandler):
                     if d.is_dir() and NIGHT_RE.match(d.name):
                         names = candidates(d.name)
                         labels = load_labels(d.name)
-                        done = sum(1 for n in names if labels.get(n, {}).get("by") == "human")
+                        done = sum(1 for n in names if labels.get(n, {}).get("by") == "human"
+                                   and labels[n].get("label") != "review")
                         out.append(dict(night=d.name, total=len(names), done=done))
                 self.send_json(out)
             elif len(parts) == 3 and parts[:2] == ["api", "night"]:
@@ -381,7 +384,7 @@ dialog h2{margin:0 0 8px;font-size:16px}
   <b>流星候補ラベル付け</b>
   <select id="night"></select>
   <select id="filter">
-    <option value="meteor">流星候補(未確認)</option><option value="meteor_all">流星(確認済みも)</option><option value="todo">未確認すべて</option><option value="all">すべて</option>
+    <option value="meteor">流星候補(未確認)</option><option value="meteor_all">流星(確認済みも)</option><option value="review">要確認</option><option value="todo">未確認すべて</option><option value="all">すべて</option>
   </select>
   <span id="title"></span><span id="state"></span>
   <span id="prog"></span>
@@ -403,7 +406,7 @@ dialog h2{margin:0 0 8px;font-size:16px}
   <div>
     <div class="box"><h3>全体(イベントの比較明合成)</h3><img id="full" alt=""></div>
     <div id="labels"></div>
-    <div id="help"><kbd>1</kbd>〜<kbd>5</kbd> ラベルを付けて次へ / <kbd>Enter</kbd> 候補(点線)のとおりにして次へ /
+    <div id="help"><kbd>1</kbd>〜<kbd>6</kbd> ラベルを付けて次へ(<kbd>6</kbd> 要確認 = 後で見直す) / <kbd>Enter</kbd> 候補(点線)のとおりにして次へ /
 <kbd>←</kbd><kbd>→</kbd> 前後 / <kbd>Space</kbd> 再生・停止 / <kbd>S</kbd> スロー(0.25倍)切り替え</div>
   </div>
   <div>
@@ -444,12 +447,16 @@ function rebuild() {
   const f = $("filter").value;
   view = f === "meteor" ? items.filter(x => x.by !== "human" && x.label === "meteor")
        : f === "meteor_all" ? items.filter(x => x.label === "meteor")
+       : f === "review" ? items.filter(x => x.label === "review")
        : f === "todo" ? items.filter(x => x.by !== "human") : items.slice();
 }
 function show() {
-  const done = items.filter(x => x.by === "human").length;
-  $("prog").textContent = `確認済み ${done}/${items.length}`;
-  if (!view.length) { $("title").textContent = $("filter").value === "meteor" ? "(未確認の流星候補はありません)" : "(この夜の未確認はありません)"; $("state").textContent = "";
+  const done = items.filter(x => x.by === "human" && x.label !== "review").length;
+  const nrev = items.filter(x => x.label === "review").length;
+  $("prog").textContent = `確認済み ${done}/${items.length}` + (nrev ? `(要確認 ${nrev})` : "");
+  const empty = {meteor: "(未確認の流星候補はありません)", meteor_all: "(流星はありません)",
+                 review: "(要確認はありません)", all: "(候補はありません)"};
+  if (!view.length) { $("title").textContent = empty[$("filter").value] || "(この夜の未確認はありません)"; $("state").textContent = "";
     $("full").removeAttribute("src"); $("crop").removeAttribute("src"); $("vid").removeAttribute("src"); return; }
   pos = Math.max(0, Math.min(pos, view.length - 1));
   const it = view[pos], n = it.name;
