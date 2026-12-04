@@ -98,9 +98,11 @@ systemctl --user status meteor-tapo.service
 
 ## メモリについて
 
-フレームの待ち行列は `run-tapo.sh` で40枚(stream1 で約440MB、2秒分)に制限しています(`bench.sh` は20枚)。
+フレームの待ち行列は `run-tapo.sh` で80枚(stream1 で約0.9GB、4秒分)に制限しています(`bench.sh` は20枚)。
 処理が追いついていれば待ち行列はほぼ空なので、実際の使用量は stream1 で約0.7GB、stream2 で約0.25GB です。
-2GB の Pi で苦しいときは `tapo.env` に `METEOR_QUEUE=20` のように書くと減らせます。
+検出したときの mp4・jpg は別スレッドで書き出します。書き出し待ちは最大15件(stream1 で1件=1秒分 約220MB、最大約3.3GB)で、
+長いイベント(飛行機など)の間だけ一時的に増えます。stream1 では 4GB 以上の Pi を勧めます。
+2GB の Pi で苦しいときは stream2 にするか、`tapo.env` に `METEOR_QUEUE=20` のように書くと減らせます。
 
 ## 自動仕分けとラベル付けページ
 

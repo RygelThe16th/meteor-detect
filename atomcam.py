@@ -303,6 +303,47 @@ def detect(img, min_length):
     return lines
 
 
+class FileWriter:
+    """ファイル(mp4・jpg)の書き出しを別スレッドで行う。
+
+    2560x1440 の mp4 は1フレーム約 44ms かかり(1秒分で約 0.9 秒)、検出と同じ
+    スレッドで書くとその間フレームを処理できず、待ち行列があふれていた。
+    仕事は登録順に1本のスレッドで実行する。待ち行列が max_jobs 件たまったら
+    登録側が待つ(メモリを使い切らないため。mp4 の1秒分が1件で約 220MB)。
+    """
+
+    def __init__(self, max_jobs=15):
+        self.jobs = queue.Queue(maxsize=max_jobs)
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        while True:
+            job = self.jobs.get()
+            if job is None:
+                return
+            try:
+                job()
+            except Exception:
+                print(traceback.format_exc())
+
+    def submit(self, func, *args):
+        self.jobs.put(lambda: func(*args))
+
+    def pending(self):
+        return self.jobs.qsize()
+
+    def close(self, timeout=120):
+        """たまっている仕事を書き終えてからスレッドを止める。"""
+        self.jobs.put(None)
+        self.thread.join(timeout=timeout)
+
+
+def _write_frames(video, frames):
+    for img in frames:
+        video.write(img)
+
+
 class AtomCam:
     def __init__(self, video_url=ATOM_CAM_RTSP, output=None, end_time="0600",
                  clock=False, mask=None, minLineLength=30, opencl=False,
@@ -374,6 +415,8 @@ class AtomCam:
             self.WIDTH, self.HEIGHT, self.FPS, self.min_length))
         # フレームの待ち行列。2560x1440 では1枚約11MB(200枚で約2.2GB)。
         self.image_queue = queue.Queue(maxsize=queue_size)
+        # イベントの mp4・jpg を書き出すスレッド。
+        self.writer = FileWriter()
 
     def __del__(self):
         now = datetime.now()
@@ -471,7 +514,8 @@ class AtomCam:
             if not self.mp4 and qsize > self.image_queue.maxsize // 2:
                 now = datetime.now()
                 if last_warn is None or (now - last_warn).seconds >= 60:
-                    print("# warning: processing is falling behind (queue={})".format(qsize))
+                    print("# warning: processing is falling behind (queue={}, writer={})".format(
+                        qsize, self.writer.pending()))
                     last_warn = now
 
             img_list = []
@@ -534,9 +578,10 @@ class AtomCam:
             return
         self.event = None
         if ev["video"] is not None:
-            ev["video"].release()
-        cv2.imwrite(str(Path(self.output_dir, ev["name"] + ".jpg")),
-                    ev["composite"])
+            self.writer.submit(ev["video"].release)
+        self.writer.submit(cv2.imwrite,
+                           str(Path(self.output_dir, ev["name"] + ".jpg")),
+                           ev["composite"])
         duration = (ev["last"] - ev["start"]).total_seconds() + 1
         print("# event {}: {} detections in {:.0f}s".format(
             ev["name"], ev["count"], duration))
@@ -572,8 +617,7 @@ class AtomCam:
             # 直前の秒(流星の出現の瞬間が入っていることがある)を先頭に入れる。
             # jpg の合成にも含める。
             for pre_list, pre_comp in self.pre_batches:
-                for img in pre_list:
-                    video.write(img)
+                self.writer.submit(_write_frames, video, pre_list)
                 ev["composite"] = cv2.max(ev["composite"], pre_comp)
             self.pre_batches.clear()
         else:
@@ -582,8 +626,7 @@ class AtomCam:
 
         ev["count"] += 1
         if ev["movie_secs"] < self.event_movie_max:
-            for img in img_list:
-                ev["video"].write(img)
+            self.writer.submit(_write_frames, ev["video"], img_list)
             ev["movie_secs"] += 1
 
     def detect_meteor(self, img_list, t0=None):
@@ -841,6 +884,9 @@ def streaming_thread(args):
         sys.exit(1)
     finally:
         atom.stop()
+        # 書きかけの mp4・jpg を書き終えてから終わる。
+        atom.close_event()
+        atom.writer.close()
 
     t_in.join(timeout=10)
     return

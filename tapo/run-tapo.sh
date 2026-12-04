@@ -52,7 +52,7 @@ cd "$HERE"
 exec "$PYTHON" atomcam.py -n -s \
     --url-env TAPO_RTSP_URL \
     --mask "$HERE/mask_tapo_c325wb.png" \
-    --queue "${METEOR_QUEUE:-40}" \
+    --queue "${METEOR_QUEUE:-80}" \
     --event_gap "${METEOR_EVENT_GAP:-5}" \
     --event_movie_max "${METEOR_EVENT_MOVIE_MAX:-10}" \
     --pre_seconds "${METEOR_PRE_SECONDS:-1}" \
