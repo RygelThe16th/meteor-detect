@@ -1,0 +1,10 @@
+[Unit]
+Description=meteor-detect: 毎朝、7日より前の夜の候補ファイルを削除
+
+[Timer]
+# 自動仕分け(05:30)の後
+OnCalendar=*-*-* 06:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
