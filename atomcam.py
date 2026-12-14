@@ -348,11 +348,14 @@ class AtomCam:
     def __init__(self, video_url=ATOM_CAM_RTSP, output=None, end_time="0600",
                  clock=False, mask=None, minLineLength=30, opencl=False,
                  queue_size=200, event_gap=0, event_movie_max=10,
-                 pre_seconds=0):
+                 pre_seconds=0, event_max=0):
         self._running = False
         # 連続検出を1イベントにまとめる設定(event_gap=0 なら従来どおり毎秒別ファイル)。
         self.event_gap = event_gap
         self.event_movie_max = event_movie_max
+        # 1イベントの長さの上限(秒、0なら無制限)。雨の夜のレンズの水滴などで
+        # 検出が何時間も続くと、その間の流星が同じイベントに埋もれるので区切る。
+        self.event_max = event_max
         self.event = None
         # イベント開始時に動画の先頭へ入れる直前の秒(バッチ)。
         # 2560x1440 では1秒あたり約220MB のメモリを使う。
@@ -592,9 +595,14 @@ class AtomCam:
         最後の検出から event_gap 秒以内の検出は同じイベントとし、
         jpg はイベント全体の比較明合成1枚、mp4 は検出した秒だけを
         event_movie_max 秒まで1本につなげる。
+        イベントが event_max 秒(>0 のとき)に達したら閉じ、次の検出から
+        新しいイベントにする。
         """
         ev = self.event
-        if ev is not None and (t0 - ev["last"]).total_seconds() > self.event_gap:
+        if ev is not None and (
+                (t0 - ev["last"]).total_seconds() > self.event_gap or
+                (self.event_max > 0 and
+                 (t0 - ev["start"]).total_seconds() >= self.event_max)):
             self.close_event()
             ev = None
         if not detected:
@@ -855,7 +863,8 @@ def streaming_thread(args):
     # print(url)
     atom = AtomCam(url, args.output, args.to, args.clock,
                    args.mask, args.min_length, args.opencl, args.queue,
-                   args.event_gap, args.event_movie_max, args.pre_seconds)
+                   args.event_gap, args.event_movie_max, args.pre_seconds,
+                   args.event_max)
     if not atom.capture.isOpened():
         print("# cannot open video source", file=sys.stderr)
         return
@@ -930,6 +939,9 @@ if __name__ == '__main__':
                              "0 なら従来どおり毎秒別ファイル (default: 0)")
     parser.add_argument('--event_movie_max', type=int, default=10,
                         help="イベントの mp4 に入れる検出秒数の上限 (default: 10)")
+    parser.add_argument('--event_max', type=int, default=0,
+                        help="1イベントの長さの上限秒数。これを超えて検出が続いたら"
+                             "新しいイベントに区切る(0 なら無制限。default: 0)")
     parser.add_argument('--pre_seconds', type=int, default=0,
                         help="イベントの mp4/jpg に検出直前の秒数分の映像も入れる"
                              "(--event_gap 指定時のみ。1秒あたり約220MB@2560x1440 のメモリを使う。default: 0)")
