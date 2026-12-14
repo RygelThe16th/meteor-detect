@@ -1,5 +1,5 @@
 [Unit]
-Description=meteor-detect: 古い夜の候補 mp4・jpg を削除(流星と確認済みは残す)
+Description=meteor-detect: 古い夜の候補 mp4・jpg を削除(流星・虫と確認済みは残す)
 After=meteor-autolabel.service
 
 [Service]

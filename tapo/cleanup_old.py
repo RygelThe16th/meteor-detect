@@ -8,7 +8,7 @@
 - 対象は <root>/YYYYMMDD/ のうち、夜の日付が今日より --days 日以上前のもの
 - 消すのは候補の YYYYMMDDhhmmss.jpg と movie-YYYYMMDDhhmmss.mp4、表示用キャッシュ .label/<名前>/
 - 残すもの:
-  - labels.csv で label=meteor の候補(自動の仮ラベルも含む)
+  - labels.csv で label=meteor・insect の候補(自動の仮ラベルも含む。虫は分類器の学習データ用)
   - 人が確認した候補(by=human。虫・飛行機・要確認なども学習データとして残す)
   - sky-*.jpg、合成画像 meteors-*.jpg、labels.csv、atomcam.log、.label/features.csv
 - labels.csv がない夜は、まだ仕分けていないので何も消さない
@@ -34,7 +34,7 @@ def keep_set(labels_path):
             name = row.get("name", "")
             label = row.get("label", "")
             # 旧形式(meteor_likely / meteor_possible)も流星として扱う
-            if row.get("by") == "human" or label.startswith("meteor"):
+            if row.get("by") == "human" or label.startswith("meteor") or label == "insect":
                 keep.add(name)
     return keep
 
@@ -82,7 +82,7 @@ def clean_night(d, dry_run):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="古い夜の候補 mp4・jpg を削除(流星と確認済みは残す)")
+    ap = argparse.ArgumentParser(description="古い夜の候補 mp4・jpg を削除(流星・虫と確認済みは残す)")
     ap.add_argument("--root", default=os.environ.get("METEOR_OUT", "/mnt/meteor"))
     ap.add_argument("--days", type=int, default=int(os.environ.get("METEOR_KEEP_DAYS", "7")),
                     help="この日数より前の夜を対象にする(既定 7)")
