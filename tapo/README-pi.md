@@ -106,6 +106,6 @@ systemctl --user status meteor-tapo.service
 
 ## 自動仕分けとラベル付けページ
 
-- `meteor-autolabel.timer`: 毎朝 05:30 に `tapo/auto_label.py` で最新の夜の候補を仮仕分けし、`labels.csv` に by=auto で書く(流星 / 飛行機 / 虫 / その他)。人が付けたラベルは変えない。手動なら `~/meteor-venv/bin/python tapo/auto_label.py /mnt/meteor/YYYYMMDD`
+- `meteor-autolabel.timer`: 毎朝 05:30 に `tapo/auto_label.py` で最新の夜の候補を仮仕分けし、`labels.csv` に by=auto で書く(流星 / 飛行機 / 虫 / その他)。人が付けたラベルは変えない。その前に `tapo/train_classifier.py` が人の確認済みラベルで分類器(`/mnt/meteor/meteor_clf.joblib`、ランダムフォレスト)を学習し直し、規則で流星にした候補のうち流星の確率が 0.3(tapo.env の `METEOR_CLF_THRESHOLD`)未満のものは「要確認」(review、`clf_p` 列に確率)にする。精度の確認は `train_classifier.py --eval`。手動なら `~/meteor-venv/bin/python tapo/auto_label.py /mnt/meteor/YYYYMMDD`
 - `meteor-cleanup.timer`: 毎朝 06:00 に `tapo/cleanup_old.py` で、7日より前の夜の候補 `YYYYMMDDhhmmss.jpg`・`movie-*.mp4` を削除する。labels.csv で流星か虫(自動の仮ラベルも含む。虫は分類器の学習データ用)、または人が確認した候補は残す。sky-*.jpg・合成画像・labels.csv・atomcam.log も残す。labels.csv のない夜は消さない。日数は tapo.env の `METEOR_KEEP_DAYS` で変更できる。消す量の確認は `python3 tapo/cleanup_old.py --dry-run`
 - `meteor-label.service`: ラベル付けページ `http://<Pi のホスト名>:8000/`(常駐、LAN 内専用・認証なし)

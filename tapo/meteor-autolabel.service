@@ -5,5 +5,7 @@ After=meteor-tapo.service
 [Service]
 Type=oneshot
 EnvironmentFile=-%h/.config/meteor-detect/tapo.env
+# 人が確認したラベルで分類器を学習し直してから仕分ける(学習データが少なければ学習は飛ばす)
+ExecStartPre=-%h/meteor-venv/bin/python %h/ClaudeCode/meteor-detect/tapo/train_classifier.py
 ExecStart=%h/meteor-venv/bin/python %h/ClaudeCode/meteor-detect/tapo/auto_label.py
 Nice=10

@@ -8,7 +8,8 @@
 - 対象は <root>/YYYYMMDD/ のうち、夜の日付が今日より --days 日以上前のもの
 - 消すのは候補の YYYYMMDDhhmmss.jpg と movie-YYYYMMDDhhmmss.mp4、表示用キャッシュ .label/<名前>/
 - 残すもの:
-  - labels.csv で label=meteor・insect の候補(自動の仮ラベルも含む。虫は分類器の学習データ用)
+  - labels.csv で label=meteor・insect・review の候補(自動の仮ラベルも含む。虫は分類器の学習データ用、
+    review は規則では流星だが分類器が疑ったもの)
   - 人が確認した候補(by=human。虫・飛行機・要確認なども学習データとして残す)
   - sky-*.jpg、合成画像 meteors-*.jpg、labels.csv、atomcam.log、.label/features.csv
 - labels.csv がない夜は、まだ仕分けていないので何も消さない
@@ -34,7 +35,7 @@ def keep_set(labels_path):
             name = row.get("name", "")
             label = row.get("label", "")
             # 旧形式(meteor_likely / meteor_possible)も流星として扱う
-            if row.get("by") == "human" or label.startswith("meteor") or label == "insect":
+            if row.get("by") == "human" or label.startswith("meteor") or label in ("insect", "review"):
                 keep.add(name)
     return keep
 

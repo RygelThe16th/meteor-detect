@@ -1,7 +1,7 @@
 #!/bin/bash
 # Raspberry Pi 5(Raspberry Pi OS 64bit)に meteor-detect の実行環境を作る。
 #   ・apt で ffmpeg と python3-venv を入れる(sudo を使う)
-#   ・~/meteor-venv に numpy / opencv-python-headless / imutils を入れる
+#   ・~/meteor-venv に numpy / opencv-python-headless / imutils / scikit-learn を入れる
 #   ・~/.config/meteor-detect/tapo.env が無ければひな形を作る(権限600)
 #   ・systemd のユーザーユニットを ~/.config/systemd/user に置く(有効化はしない)
 # 何度実行しても大丈夫。
@@ -30,7 +30,7 @@ echo "== Python 仮想環境: $VENV"
 SYS_PY="${METEOR_SYS_PYTHON:-/usr/bin/python3}"
 [ -x "$VENV/bin/python" ] || "$SYS_PY" -m venv "$VENV"
 "$VENV/bin/pip" install --upgrade pip
-"$VENV/bin/pip" install numpy opencv-python-headless imutils
+"$VENV/bin/pip" install numpy opencv-python-headless imutils scikit-learn
 "$VENV/bin/python" -c "import cv2, numpy, imutils; print('opencv', cv2.__version__, '/ numpy', numpy.__version__)"
 
 echo "== 認証情報ファイル: $ENV_DIR/tapo.env"

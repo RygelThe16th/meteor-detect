@@ -9,6 +9,9 @@
   速さ・直線からのずれ・太さ・写っていたフレーム数を測る(特徴量は <夜>/.label/features.csv)
 - atomcam.log の「# event NAME: N detections in Xs」からイベントの長さを読む
 - 規則で meteor / aircraft / insect / other に分ける。人が確認したラベル(by=human)は変えない
+- 分類器(<root>/meteor_clf.joblib、tapo/train_classifier.py が作る)があれば、規則で
+  meteor にした候補のうち流星の確率が METEOR_CLF_THRESHOLD(既定 0.3)未満のものを
+  review(要確認)にする。確率は labels.csv の clf_p 列
 - --force なしでは、すでに by=auto のラベルがある候補も上書きしない(新しい候補だけ仕分ける)
 """
 import argparse
@@ -29,6 +32,7 @@ SCALE = 2          # 縮小率(2560x1440 → 1280x720 で解析)
 MAX_FRAMES = 240   # 1候補で読む最大フレーム数
 FEATURES = ["n_track", "span", "speed", "speed_cv", "resid", "width", "area",
             "first", "last", "nframes", "path", "max_thick", "thick_frames", "big_frac", "seg_thick", "thick_in_seg"]
+CLF_THRESHOLD = 0.3   # 分類器の流星確率がこれ未満なら「要確認」へ
 THICK = 60         # これより太い(px、元の解像度)塊はレンズのすぐ前のもの(明るい流星は 50 前後)
 
 
@@ -152,6 +156,27 @@ def read_events(night):
     return ev
 
 
+def feature_row(f, ev):
+    """分類器に渡す1行(特徴量 + イベントの秒数・検出数)。train_classifier.py と共通。"""
+    ndet, secs = ev if ev else (1, 1)
+    return [f[k] for k in FEATURES] + [float(secs), float(ndet)]
+
+
+def load_classifier(root):
+    path = Path(root) / "meteor_clf.joblib"
+    if not path.exists():
+        return None
+    try:
+        import joblib
+        clf = joblib.load(path)
+    except Exception as e:  # sklearn がない・壊れたファイルなど。規則だけで続ける
+        print("# classifier not used: {}".format(e), file=sys.stderr)
+        return None
+    print("# classifier: {} ({} samples, trained {})".format(
+        path, clf["n_samples"], clf["trained"]), file=sys.stderr)
+    return clf
+
+
 def classify(name, f, ev):
     """(label, 理由) を返す。"""
     ndet, secs = ev if ev else (1, 1)
@@ -233,6 +258,8 @@ def main():
             sys.exit("# no night folder in {}".format(args.root))
         night = nights[-1]
     mask = cv2.imread(args.mask, cv2.IMREAD_GRAYSCALE)
+    clf = load_classifier(night.parent)
+    threshold = float(os.environ.get("METEOR_CLF_THRESHOLD", CLF_THRESHOLD))
     names = sorted(p.stem for p in night.glob("[0-9]*.jpg") if NAME_RE.match(p.stem))
     events = read_events(night)
 
@@ -269,10 +296,16 @@ def main():
             continue
         ev = events.get(n)
         label, why = classify(n, feats[n], ev)
+        clf_p = ""
+        if clf is not None and label == "meteor":
+            p = float(clf["model"].predict_proba([feature_row(feats[n], ev)])[0, 1])
+            clf_p = "{:.2f}".format(p)
+            if p < threshold:
+                label, why = "review", "{}; clf p={:.2f}".format(why, p)
         counts[label] = counts.get(label, 0) + 1
         nr = dict(r or {}, name=n, label=label, by="auto",
                   event_len=str(ev[1]) if ev else (r or {}).get("event_len", ""),
-                  auto_note=why)
+                  auto_note=why, clf_p=clf_p)
         if args.dry_run:
             print(n, label, why, " ".join("{}={:.1f}".format(k, feats[n][k]) for k in FEATURES))
         rows[n] = nr
