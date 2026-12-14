@@ -339,6 +339,16 @@ class FileWriter:
         self.thread.join(timeout=timeout)
 
 
+def mean_frames(frames):
+    """フレームを2枚ずつ平均していき、平均画像を返す(2のべき乗枚で使う。
+    np.mean より大幅に速い: 2560x1440 の8枚で約40ms)。"""
+    imgs = list(frames)
+    while len(imgs) > 1:
+        imgs = [cv2.addWeighted(imgs[i], 0.5, imgs[i + 1], 0.5, 0)
+                for i in range(0, len(imgs) - 1, 2)]
+    return imgs[0]
+
+
 def _write_frames(video, frames):
     for img in frames:
         video.write(img)
@@ -348,7 +358,7 @@ class AtomCam:
     def __init__(self, video_url=ATOM_CAM_RTSP, output=None, end_time="0600",
                  clock=False, mask=None, minLineLength=30, opencl=False,
                  queue_size=200, event_gap=0, event_movie_max=10,
-                 pre_seconds=0, event_max=0):
+                 pre_seconds=0, event_max=0, trail_every=0, trail_minutes=10):
         self._running = False
         # 連続検出を1イベントにまとめる設定(event_gap=0 なら従来どおり毎秒別ファイル)。
         self.event_gap = event_gap
@@ -356,6 +366,13 @@ class AtomCam:
         # 1イベントの長さの上限(秒、0なら無制限)。雨の夜のレンズの水滴などで
         # 検出が何時間も続くと、その間の流星が同じイベントに埋もれるので区切る。
         self.event_max = event_max
+        # 星の軌跡(日周運動)用: trail_every 秒ごとに数フレームの平均を比較明で重ね、
+        # trail_minutes 分ごとに trail-YYYYMMDDhhmm.jpg(その区間の開始時刻)に書く。0 なら作らない。
+        self.trail_every = trail_every
+        self.trail_minutes = max(1, trail_minutes)
+        self.trail_img = None
+        self.trail_start = None
+        self.trail_last = None
         self.event = None
         # イベント開始時に動画の先頭へ入れる直前の秒(バッチ)。
         # 2560x1440 では1秒あたり約220MB のメモリを使う。
@@ -565,6 +582,7 @@ class AtomCam:
                 if not no_window:
                     cv2.imshow('{}'.format(self.source), self.composite_img)
                 self.detect_meteor(img_list, t0)
+                self.trail_update(img_list, t0)
 
             # ストリーミングの場合、終了時刻を過ぎたなら終了。
             now = datetime.now()
@@ -573,6 +591,36 @@ class AtomCam:
                 print("# end of observation at ", now)
                 self._running = False
                 return
+
+    def trail_update(self, img_list, t0):
+        """星の軌跡用の比較明合成に、このバッチの平均(8フレーム)を重ねる。"""
+        if self.trail_every <= 0 or self.opencl or len(img_list) < 8:
+            return
+        if self.trail_last is not None and \
+                (t0 - self.trail_last).total_seconds() < self.trail_every:
+            return
+        # 区間の切れ目(trail_minutes 分ごと)を越えたら書き出して新しく始める
+        seg = t0.replace(minute=t0.minute - t0.minute % self.trail_minutes
+                         if self.trail_minutes < 60 else 0, second=0, microsecond=0)
+        if self.trail_start is not None and seg != self.trail_start:
+            self.trail_flush()
+        self.trail_last = t0
+        step = max(1, len(img_list) // 8)
+        m = mean_frames(img_list[::step][:8])
+        if self.trail_img is None:
+            self.trail_img, self.trail_start = m, seg
+        else:
+            cv2.max(self.trail_img, m, self.trail_img)
+
+    def trail_flush(self):
+        """書きかけの星の軌跡の区間を jpg に書き出す。"""
+        if self.trail_img is None:
+            return
+        path = str(Path(self.output_dir,
+                        "trail-" + self.trail_start.strftime("%Y%m%d%H%M") + ".jpg"))
+        self.writer.submit(cv2.imwrite, path, self.trail_img,
+                           [cv2.IMWRITE_JPEG_QUALITY, 95])
+        self.trail_img = self.trail_start = None
 
     def close_event(self):
         """進行中のイベントを閉じ、イベント全体の比較明合成画像を書き出す。"""
@@ -864,7 +912,7 @@ def streaming_thread(args):
     atom = AtomCam(url, args.output, args.to, args.clock,
                    args.mask, args.min_length, args.opencl, args.queue,
                    args.event_gap, args.event_movie_max, args.pre_seconds,
-                   args.event_max)
+                   args.event_max, args.trail_every, args.trail_minutes)
     if not atom.capture.isOpened():
         print("# cannot open video source", file=sys.stderr)
         return
@@ -895,6 +943,7 @@ def streaming_thread(args):
         atom.stop()
         # 書きかけの mp4・jpg を書き終えてから終わる。
         atom.close_event()
+        atom.trail_flush()
         atom.writer.close()
 
     t_in.join(timeout=10)
@@ -942,6 +991,10 @@ if __name__ == '__main__':
     parser.add_argument('--event_max', type=int, default=0,
                         help="1イベントの長さの上限秒数。これを超えて検出が続いたら"
                              "新しいイベントに区切る(0 なら無制限。default: 0)")
+    parser.add_argument('--trail_every', type=int, default=0,
+                        help="星の軌跡用に、この秒数ごとに1秒分の平均を比較明で重ねる(0 なら作らない。default: 0)")
+    parser.add_argument('--trail_minutes', type=int, default=10,
+                        help="星の軌跡の画像 trail-YYYYMMDDhhmm.jpg を何分ごとに書くか (default: 10)")
     parser.add_argument('--pre_seconds', type=int, default=0,
                         help="イベントの mp4/jpg に検出直前の秒数分の映像も入れる"
                              "(--event_gap 指定時のみ。1秒あたり約220MB@2560x1440 のメモリを使う。default: 0)")

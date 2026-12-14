@@ -10,7 +10,7 @@
   by=auto は自動の仮ラベル(画面では「候補」として表示)。
   「要確認」(review)は後で見直すための印(人が付ける。学習や合成画像には使わない)
 - 表示用の縮小画像・切り出し画像・H.264 動画は <root>/YYYYMMDD/.label/ にキャッシュする
-- 「合成画像」から、流星と仕分けた候補を1枚に重ねた画像(stack_meteors.py)を作って見られる。「星を残す」で背景を1つの時刻の星空にできる。
+- 「合成画像」から、流星と仕分けた候補を1枚に重ねた画像(stack_meteors.py)を作って見られる。背景は、星なし・1つの時刻の星空・星の軌跡(日周運動)から選べる。
   <root>/YYYYMMDD/meteors-YYYYMMDD[-auto][-time].jpg に保存する
 - 認証はないので、家の LAN の中だけで使うこと。
   書き込むのは labels.csv と .label/ と meteors-*.jpg だけ
@@ -45,7 +45,7 @@ OLD_LABELS = {"meteor_likely": "meteor", "meteor_possible": "meteor",
 NIGHT_RE = re.compile(r"^\d{8}$")
 NAME_RE = re.compile(r"^\d{14}$")
 MEDIA = {"full.jpg": "image/jpeg", "crop.jpg": "image/jpeg", "crop.mp4": "video/mp4"}
-STACK_RE = re.compile(r"^meteors-\d{8}(-auto)?(-time)?(-stars)?\.jpg$")
+STACK_RE = re.compile(r"^meteors-\d{8}(-auto)?(-time)?(-stars|-trails)?\.jpg$")
 
 ROOT = None
 MASK = None
@@ -212,14 +212,14 @@ def stack_files(night):
     return out
 
 
-def start_stack(night, include_auto, annotate, stars=False):
+def start_stack(night, include_auto, annotate, background=""):
     d = night_dir(night)
     with _stack_lock:
         if _stack_job.get("state") == "running":
             return False
         _stack_job.clear()
         _stack_job.update(night=night, state="running", i=0, n=0, msg="準備中",
-                          include_auto=include_auto, annotate=annotate, stars=stars)
+                          include_auto=include_auto, annotate=annotate, background=background)
 
     def progress(i, n):
         _stack_job.update(i=i, n=n, msg="{}/{} 件目".format(i, n))
@@ -227,7 +227,8 @@ def start_stack(night, include_auto, annotate, stars=False):
     def run():
         try:
             used, total, dst = stack_meteors.stack(
-                d, include_auto, annotate, MASK, progress=progress, stars=stars)
+                d, include_auto, annotate, MASK, progress=progress,
+                stars=background == "stars", trails=background == "trails")
             _stack_job.update(state="done", file=dst.name,
                               msg="{}/{} 件を重ねました".format(used, total))
         except ValueError as e:
@@ -333,7 +334,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/stack":
                 night_dir(req.get("night"))
                 ok = start_stack(req.get("night"), bool(req.get("include_auto")),
-                                 bool(req.get("annotate")), bool(req.get("stars")))
+                                 bool(req.get("annotate")), str(req.get("background") or ""))
                 return self.send_json({"ok": ok} if ok else {"error": "busy"}, 200 if ok else 409)
             night, name, label = req.get("night"), req.get("name"), req.get("label")
             if label not in LABEL_KEYS or not NAME_RE.match(name or "") \
@@ -395,7 +396,9 @@ dialog h2{margin:0 0 8px;font-size:16px}
   <div class="row">
     <label><input type="checkbox" id="stauto"> 未確認の流星候補(自動の仕分け)も入れる</label>
     <label><input type="checkbox" id="sttime"> 各流星の横に時刻を入れる</label>
-    <label><input type="checkbox" id="ststars"> 星を残す(背景を星が一番よく写った時刻の星空にする)</label>
+    <label>背景 <select id="stbg"><option value="">いつもの(星なし)</option>
+      <option value="stars">星空(星が一番よく写った時刻)</option>
+      <option value="trails">星の軌跡(日周運動、一晩分)</option></select></label>
     <button id="stgo">作成</button>
     <button id="stclose">閉じる</button>
   </div>
@@ -515,7 +518,7 @@ async function stRefresh() {
   $("stgo").disabled = r.busy;
   $("stfiles").innerHTML = r.files.map(f => {
     const t = new Date(f.mtime * 1000).toLocaleString("ja-JP", {month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit"});
-    const kind = (f.name.includes("-auto") ? "未確認も含む" : "確認済みのみ") + (f.name.includes("-time") ? "・時刻あり" : "") + (f.name.includes("-stars") ? "・星あり" : "");
+    const kind = (f.name.includes("-auto") ? "未確認も含む" : "確認済みのみ") + (f.name.includes("-time") ? "・時刻あり" : "") + (f.name.includes("-stars") ? "・星空" : "") + (f.name.includes("-trails") ? "・星の軌跡" : "");
     return `<a href="/stack/${night}/${f.name}?t=${f.mtime}" data-n="${f.name}" data-t="${f.mtime}">${kind}(${t})</a>`;
   }).join("");
   $("stfiles").querySelectorAll("a").forEach(a => a.onclick = e => { e.preventDefault(); stShow(a.dataset.n, a.dataset.t); });
@@ -535,7 +538,7 @@ $("stclose").onclick = () => $("stackdlg").close();
 $("stackdlg").addEventListener("close", () => clearTimeout(stTimer));
 $("stgo").onclick = async () => {
   const r = await fetch("/api/stack", {method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({night, include_auto: $("stauto").checked, annotate: $("sttime").checked, stars: $("ststars").checked})});
+    body: JSON.stringify({night, include_auto: $("stauto").checked, annotate: $("sttime").checked, background: $("stbg").value})});
   if (!r.ok) { $("stmsg").textContent = "作成中のものがあります"; return; }
   stShown = ""; stRefresh();
 };

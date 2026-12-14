@@ -7,6 +7,8 @@
 #   tapo.env で METEOR_EVENT_GAP(連続検出をまとめる秒数、既定5、0で従来どおり)、
 #   METEOR_EVENT_MOVIE_MAX(イベント動画の上限秒数、既定10)、
 #   METEOR_EVENT_MAX(1イベントの長さの上限秒数、既定300、0で無制限)、
+#   METEOR_TRAIL_EVERY(星の軌跡用に何秒ごとに重ねるか、既定5、0で作らない)、
+#   METEOR_TRAIL_MINUTES(星の軌跡の画像を何分ごとに書くか、既定10)、
 #   METEOR_PRE_SECONDS(イベントに入れる検出直前の秒数、既定1、0で無し)も指定できる。
 set -eu
 
@@ -57,6 +59,8 @@ exec "$PYTHON" atomcam.py -n -s \
     --event_gap "${METEOR_EVENT_GAP:-5}" \
     --event_movie_max "${METEOR_EVENT_MOVIE_MAX:-10}" \
     --event_max "${METEOR_EVENT_MAX:-300}" \
+    --trail_every "${METEOR_TRAIL_EVERY:-5}" \
+    --trail_minutes "${METEOR_TRAIL_MINUTES:-10}" \
     --pre_seconds "${METEOR_PRE_SECONDS:-1}" \
     -o "$OUT_DIR" \
     -t "$END_TIME" >> "$OUT_DIR/atomcam.log"

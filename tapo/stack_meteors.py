@@ -3,8 +3,8 @@
 
 使い方:
     ~/meteor-venv/bin/python tapo/stack_meteors.py /mnt/meteor/20261129 [--include-auto] [--annotate]
-        [--stars [--star-time HHMM]]
-    → <夜のフォルダ>/meteors-20261129[-auto][-time][-stars].jpg
+        [--stars [--star-time HHMM] | --trails [--trail-from HHMM] [--trail-to HHMM]]
+    → <夜のフォルダ>/meteors-20261129[-auto][-time][-stars|-trails].jpg
     (ラベル付けページの「合成画像」ボタンからも作れる)
 
 - labels.csv で label=meteor かつ人が確認した(by=human)候補を使う
@@ -15,6 +15,9 @@
 - --stars で背景を1つの時刻の星空にする(星が点で残る)。その流星候補の動画の全フレームの
   平均(ノイズが減る)。時刻は星が一番多く写った流星を自動で選ぶか、--star-time で指定。
   ほかの時刻の流星は地上に対して同じ位置に重ねるので、星とは厳密には合わない
+- --trails で背景を星の軌跡(日周運動)にする。観測中に atomcam.py --trail_every が
+  10分ごとに書く trail-YYYYMMDDhhmm.jpg を比較明で重ねる。--trail-from/--trail-to で時間を絞れる
+  (月や雲・薄明の時間を外すなど)
 """
 import argparse
 import csv
@@ -78,10 +81,34 @@ def meteor_mask(night, name, mask_file, want_sky=False):
     return soft, (int(min(xs[i] + 12, w - 130)), int(max(ys[i], 110))), sky
 
 
-def output_name(night_name, include_auto=False, annotate=False, stars=False):
-    """既定の出力ファイル名(確認済みのみ / 自動も含む、時刻あり/なし、星空の背景で分ける)。"""
+def output_name(night_name, include_auto=False, annotate=False, stars=False, trails=False):
+    """既定の出力ファイル名(確認済みのみ / 自動も含む、時刻あり/なし、背景の種類で分ける)。"""
     return "meteors-{}{}{}{}.jpg".format(night_name, "-auto" if include_auto else "",
-                                         "-time" if annotate else "", "-stars" if stars else "")
+                                         "-time" if annotate else "",
+                                         "-trails" if trails else "-stars" if stars else "")
+
+
+def night_minutes(hhmm):
+    """夜をまたぐ時刻を比べるための分(18時より前は翌日として数える)。"""
+    m = int(hhmm[:2]) * 60 + int(hhmm[2:4])
+    return m + 24 * 60 if m < 18 * 60 else m
+
+
+def trail_background(night, t_from=None, t_to=None):
+    """trail-*.jpg を比較明で重ねた星の軌跡と、(最初, 最後) の時刻 HHMM を返す。"""
+    paths = sorted(night.glob("trail-[0-9]*.jpg"), key=lambda p: p.stem[6:])
+    lo = night_minutes(t_from) if t_from else -1
+    hi = night_minutes(t_to) if t_to else 10 ** 9
+    paths = [p for p in paths if lo <= night_minutes(p.stem[-4:]) < hi]
+    out = None
+    for p in paths:
+        img = cv2.imread(str(p))
+        if img is None:
+            continue
+        out = img if out is None else cv2.max(out, img)
+    if out is None:
+        return None, None
+    return out.astype(np.float32), (paths[0].stem[-4:], paths[-1].stem[-4:])
 
 
 def star_score(img):
@@ -99,12 +126,8 @@ def star_background(night, names, imgs, star_time=None):
     if not have:
         return None, None
     if star_time:
-        # 夜をまたぐので、18時より前は翌日として比べる
-        def minutes(hhmm):
-            m = int(hhmm[:2]) * 60 + int(hhmm[2:4])
-            return m + 24 * 60 if m < 18 * 60 else m
-        want = minutes(star_time)
-        pick = min(have, key=lambda n: abs(minutes(n[8:12]) - want))
+        want = night_minutes(star_time)
+        pick = min(have, key=lambda n: abs(night_minutes(n[8:12]) - want))
     else:
         pick = max(have, key=lambda n: star_score(imgs[n]))
     acc, k = None, 0
@@ -120,7 +143,8 @@ def star_background(night, names, imgs, star_time=None):
 
 
 def stack(night, include_auto=False, annotate=False, mask_file=None, output=None,
-          progress=None, stars=False, star_time=None):
+          progress=None, stars=False, star_time=None, trails=False,
+          trail_from=None, trail_to=None):
     """流星を1枚に重ねて保存し、(重ねた件数, 対象の件数, 出力パス) を返す。
     対象がなければ ValueError。progress(i, n) で進み具合を知らせる。"""
     night = Path(night)
@@ -137,21 +161,27 @@ def stack(night, include_auto=False, annotate=False, mask_file=None, output=None
                          "確認済みの流星がありません(自動の仕分けも入れるなら --include-auto)")
 
     imgs = {n: cv2.imread(str(night / f"{n}.jpg")) for n in names}
-    base = star_name = None
-    if stars:
+    base = star_name = trail_span = None
+    if trails:
+        base, trail_span = trail_background(night, trail_from, trail_to)
+        if base is None:
+            raise ValueError("この夜(の指定した時間)には星の軌跡の画像 trail-*.jpg がありません")
+    elif stars:
         base, star_name = star_background(night, names, imgs, star_time)
         if base is None:
             print("# 星空の背景にする動画がないので、いつもの背景にします")
     if base is None:
         sample = [imgs[n] for n in names[:: max(1, len(names) // 15)]]
         base = np.median(np.stack(sample), axis=0).astype(np.float32)
+    # 星空・軌跡の背景はノイズが少ないので、流星は光の部分だけを足す
+    base_clean = star_name is not None or trail_span is not None
     out = base.copy()
     used = 0
     notes = []
     for i, n in enumerate(names):
         if progress:
             progress(i, len(names))
-        soft, pos, sky = meteor_mask(night, n, mask_file, want_sky=star_name is not None)
+        soft, pos, sky = meteor_mask(night, n, mask_file, want_sky=base_clean)
         if soft is None:
             print(f"# {n}: 線が取れないので飛ばします")
             continue
@@ -164,7 +194,8 @@ def stack(night, include_auto=False, annotate=False, mask_file=None, output=None
         out = out * (1 - soft[..., None]) + lighter * soft[..., None]
         used += 1
         notes.append((f"{n[8:10]}:{n[10:12]}:{n[12:14]}", pos))
-    dst = Path(output) if output else night / output_name(night.name, include_auto, annotate, stars)
+    dst = Path(output) if output else night / output_name(night.name, include_auto, annotate,
+                                                          stars, trails)
     out = np.clip(out, 0, 255).astype(np.uint8)
     # カメラの日時表示(マスク部分)は何枚分も重なって崩れるので消し、夜の日付と件数を書く
     h, w = out.shape[:2]
@@ -175,6 +206,9 @@ def stack(night, include_auto=False, annotate=False, mask_file=None, output=None
     title = f"{d[:4]}-{d[4:6]}-{d[6:]} night  meteors: {used}"
     if star_name:
         title += f"  stars: {star_name[8:10]}:{star_name[10:12]}"
+    if trail_span:
+        a, b = trail_span
+        title += f"  trails: {a[:2]}:{a[2:]}-{b[:2]}:{b[2:]}"
     cv2.putText(out, title, (20, 60),
                 cv2.FONT_HERSHEY_SIMPLEX, 1.6, (255, 255, 255), 3, cv2.LINE_AA)
     if annotate:
@@ -197,14 +231,22 @@ def main():
     ap.add_argument("--stars", action="store_true", help="背景を1つの時刻の星空にする(星を残す)")
     ap.add_argument("--star-time", metavar="HHMM",
                     help="--stars の背景にする時刻(一番近い流星候補の動画を使う。既定は星が一番多い時刻)")
+    ap.add_argument("--trails", action="store_true",
+                    help="背景を星の軌跡(日周運動)にする(観測中に作った trail-*.jpg を使う)")
+    ap.add_argument("--trail-from", metavar="HHMM", help="--trails で使う時間の始め")
+    ap.add_argument("--trail-to", metavar="HHMM", help="--trails で使う時間の終わり")
     ap.add_argument("--mask", default=str(REPO / "mask_tapo_c325wb.png"))
     ap.add_argument("-o", "--output", help="出力ファイル(既定 <夜>/meteors-<夜>[-auto][-time].jpg)")
     a = ap.parse_args()
     try:
-        if a.star_time and not (len(a.star_time) == 4 and a.star_time.isdigit()):
-            raise ValueError("--star-time は HHMM の形で(例 0130)")
+        for v in (a.star_time, a.trail_from, a.trail_to):
+            if v and not (len(v) == 4 and v.isdigit()):
+                raise ValueError("時刻は HHMM の形で(例 0130)")
+        trails = a.trails or bool(a.trail_from or a.trail_to)
         used, total, dst = stack(a.night, a.include_auto, a.annotate, a.mask, a.output,
-                                 stars=a.stars or bool(a.star_time), star_time=a.star_time)
+                                 stars=not trails and (a.stars or bool(a.star_time)),
+                                 star_time=a.star_time, trails=trails,
+                                 trail_from=a.trail_from, trail_to=a.trail_to)
     except ValueError as e:
         sys.exit(str(e))
     print(f"{used}/{total} 件を重ねました → {dst}")
