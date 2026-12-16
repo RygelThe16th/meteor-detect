@@ -43,8 +43,14 @@ case "$OUT_BASE" in
         fi ;;
 esac
 
-# 観測開始日ごとのフォルダに出力する。
-OUT_DIR="$OUT_BASE/$(date +%Y%m%d)"
+# 観測開始日ごとのフォルダに出力する。停電などで夜中(0時〜終了時刻)に
+# 再起動した場合は前日のフォルダに続けて書く(autolabel が「最新の夜」を正しく拾えるように)。
+if [ "$NOW_HM" -lt $((10#$END_TIME)) ]; then
+    NIGHT="$(date -d yesterday +%Y%m%d)"
+else
+    NIGHT="$(date +%Y%m%d)"
+fi
+OUT_DIR="$OUT_BASE/$NIGHT"
 mkdir -p "$OUT_DIR"
 
 : "${TAPO_RTSP_URL:?TAPO_RTSP_URL が $ENV_FILE にありません}"

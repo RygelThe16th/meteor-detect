@@ -5,6 +5,9 @@ Description=meteor-detect (Tapo C325WB) を毎夕起動
 # 日没後に起動(季節に合わせて調整)。終了は run-tapo.sh の引数(0515。薄明の誤検出を避ける)。
 OnCalendar=*-*-* 17:30
 Persistent=true
+# 停電などで観測中に落ちた場合に備え、起動 3 分後にも一度起動する(カメラの起動待ち)。
+# 昼間なら run-tapo.sh が何もせず終わる。すでに動いていれば何も起きない。
+OnBootSec=3min
 
 [Install]
 WantedBy=timers.target
