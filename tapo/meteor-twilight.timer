@@ -1,0 +1,10 @@
+[Unit]
+Description=meteor-detect: 毎週月曜に観測時間を天文薄明に合わせる
+
+[Timer]
+# 昼のうちに(その夜の観測開始より前に)更新する。
+OnCalendar=Mon *-*-* 12:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

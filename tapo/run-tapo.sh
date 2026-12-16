@@ -3,7 +3,9 @@
 #   認証情報は ~/.config/meteor-detect/tapo.env(権限600、git/ownCloud 管理外)から読む。
 #     TAPO_RTSP_URL=rtsp://<アカウント>:<パスワード>@192.168.178.224:554/stream1
 #     OPENCV_FFMPEG_CAPTURE_OPTIONS="rtsp_transport;tcp"
-#   使い方: run-tapo.sh [終了時刻hhmm(既定 0515)]
+#   使い方: run-tapo.sh [終了時刻hhmm]
+#   終了時刻を省略すると ~/.config/meteor-detect/night.env の METEOR_END(毎週 tapo/twilight.py が
+#   天文薄明から書く)、それもなければ 0515。
 #   tapo.env で METEOR_EVENT_GAP(連続検出をまとめる秒数、既定5、0で従来どおり)、
 #   METEOR_EVENT_MOVIE_MAX(イベント動画の上限秒数、既定10)、
 #   METEOR_EVENT_MAX(1イベントの長さの上限秒数、既定300、0で無制限)、
@@ -12,7 +14,6 @@
 #   METEOR_PRE_SECONDS(イベントに入れる検出直前の秒数、既定1、0で無し)も指定できる。
 set -eu
 
-END_TIME="${1:-0515}"
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 PYTHON="${METEOR_PYTHON:-$HOME/meteor-venv/bin/python}"
 ENV_FILE="${METEOR_ENV:-$HOME/.config/meteor-detect/tapo.env}"
@@ -21,12 +22,17 @@ ENV_FILE="${METEOR_ENV:-$HOME/.config/meteor-detect/tapo.env}"
 set -a
 . "$ENV_FILE"
 set +a
+NIGHT_ENV="${METEOR_NIGHT_ENV:-$HOME/.config/meteor-detect/night.env}"
+if [ -f "$NIGHT_ENV" ]; then
+    . "$NIGHT_ENV"
+fi
+END_TIME="${1:-${METEOR_END:-0515}}"
 OUT_BASE="${METEOR_OUT:-$HOME/meteor-out}"
 
 # 昼間に起動された場合(停電後の再起動で timer の Persistent が働いた等)は何もしない。
-# 終了時刻 〜 METEOR_DAY_END(既定 1600)の間は起動しない。
+# 終了時刻 〜 METEOR_DAY_END(既定は night.env の METEOR_START、なければ 1600)の間は起動しない。
 NOW_HM=$((10#$(date +%H%M)))
-DAY_END="${METEOR_DAY_END:-1600}"
+DAY_END="${METEOR_DAY_END:-${METEOR_START:-1600}}"
 if [ "$NOW_HM" -ge $((10#$END_TIME)) ] && [ "$NOW_HM" -lt $((10#$DAY_END)) ]; then
     echo "# daytime ($(date +%H:%M)): skipped. 夜間(${DAY_END}〜${END_TIME})のみ動作します。"
     exit 0

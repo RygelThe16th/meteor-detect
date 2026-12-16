@@ -2,7 +2,9 @@
 Description=meteor-detect (Tapo C325WB) を毎夕起動
 
 [Timer]
-# 日没後に起動(季節に合わせて調整)。終了は run-tapo.sh の引数(0515。薄明の誤検出を避ける)。
+# 日没後に起動。毎週 tapo/twilight.py が天文薄明から計算して
+# meteor-tapo.timer.d/twilight.conf で上書きする(17:30 はそれがないときの既定)。
+# 終了は night.env の METEOR_END(なければ 0515)。
 OnCalendar=*-*-* 17:30
 Persistent=true
 # 停電などで観測中に落ちた場合に備え、起動 3 分後にも一度起動する(カメラの起動待ち)。

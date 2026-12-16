@@ -72,7 +72,7 @@ METEOR_OUT=/mnt/ssd/meteor-out
 
 ## 5. 毎晩自動で動かす(Pi で実行)
 
-17:30 に起動し、翌朝 05:15 に終了(薄明の誤検出を避けるため)します(時刻は `~/.config/systemd/user/meteor-tapo.timer` と `meteor-tapo.service` で変更)。
+天文薄明の 30 分前に起動し、翌朝の天文薄明の 30 分後に終了します。時刻は `meteor-twilight.timer` が毎週月曜 12:00 に `tapo/twilight.py` で計算し直します(その週でいちばん遅い薄明の終わり − 30 分 〜 いちばん早い薄明の始まり + 30 分。観測地は tapo.env の `METEOR_LAT` / `METEOR_LON` に書く(必須。git には入れない)、余裕の分数は `METEOR_TWILIGHT_MARGIN`)。結果は `~/.config/meteor-detect/night.env` と `~/.config/systemd/user/meteor-tapo.timer.d/twilight.conf` に書かれます。計算結果の確認だけなら `python3 tapo/twilight.py --dry-run`。twilight.py を動かす前は 17:30 〜 05:15 です。
 
 ```bash
 systemctl --user enable --now meteor-tapo.timer
@@ -106,6 +106,6 @@ systemctl --user status meteor-tapo.service
 
 ## 自動仕分けとラベル付けページ
 
-- `meteor-autolabel.timer`: 毎朝 05:30 に `tapo/auto_label.py` で最新の夜の候補を仮仕分けし、`labels.csv` に by=auto で書く(流星 / 飛行機 / 虫 / その他)。人が付けたラベルは変えない。その前に `tapo/train_classifier.py` が人の確認済みラベルで分類器(`/mnt/meteor/meteor_clf.joblib`、ランダムフォレスト)を学習し直し、規則で流星にした候補のうち流星の確率が 0.3(tapo.env の `METEOR_CLF_THRESHOLD`)未満のものは「要確認」(review、`clf_p` 列に確率)にする。精度の確認は `train_classifier.py --eval`。手動なら `~/meteor-venv/bin/python tapo/auto_label.py /mnt/meteor/YYYYMMDD`
+- `meteor-autolabel.timer`: 毎朝、観測終了の 15 分後(twilight.py が設定。既定 05:30)に `tapo/auto_label.py` で最新の夜の候補を仮仕分けし、`labels.csv` に by=auto で書く(流星 / 飛行機 / 虫 / その他)。人が付けたラベルは変えない。その前に `tapo/train_classifier.py` が人の確認済みラベルで分類器(`/mnt/meteor/meteor_clf.joblib`、ランダムフォレスト)を学習し直し、規則で流星にした候補のうち流星の確率が 0.3(tapo.env の `METEOR_CLF_THRESHOLD`)未満のものは「要確認」(review、`clf_p` 列に確率)にする。精度の確認は `train_classifier.py --eval`。手動なら `~/meteor-venv/bin/python tapo/auto_label.py /mnt/meteor/YYYYMMDD`
 - `meteor-cleanup.timer`: 毎朝 06:00 に `tapo/cleanup_old.py` で、7日より前の夜の候補 `YYYYMMDDhhmmss.jpg`・`movie-*.mp4` を削除する。labels.csv で流星か虫(自動の仮ラベルも含む。虫は分類器の学習データ用)、または人が確認した候補は残す。sky-*.jpg・合成画像・labels.csv・atomcam.log も残す。labels.csv のない夜は消さない。日数は tapo.env の `METEOR_KEEP_DAYS` で変更できる。消す量の確認は `python3 tapo/cleanup_old.py --dry-run`
 - `meteor-label.service`: ラベル付けページ `http://<Pi のホスト名>:8000/`(常駐、LAN 内専用・認証なし)。「合成画像」で流星を1枚に重ねた画像(`tapo/stack_meteors.py`)を作れる。背景は、星なし(既定)・星空(星が一番よく写った時刻の動画の全フレームの平均。コマンドなら `--stars`、時刻の指定は `--star-time HHMM`)・星の軌跡(コマンドなら `--trails`、`--trail-from/--trail-to HHMM` で時間を絞れる)から選べる。星の軌跡は、観測中に atomcam.py が 5 秒ごとに 1 秒分の平均(8 フレーム)を比較明で重ね、10 分ごとに `trail-YYYYMMDDhhmm.jpg`(約 1.2MB、1 晩 約 90MB、自動削除の対象外)に書いたものを使う(tapo.env の `METEOR_TRAIL_EVERY`・`METEOR_TRAIL_MINUTES`)

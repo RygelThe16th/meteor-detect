@@ -5,7 +5,7 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/ClaudeCode/meteor-detect/tapo/run-tapo.sh 0515
+ExecStart=%h/ClaudeCode/meteor-detect/tapo/run-tapo.sh
 Restart=on-failure
 RestartSec=60
 Nice=5

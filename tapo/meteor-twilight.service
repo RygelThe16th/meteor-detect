@@ -1,0 +1,7 @@
+[Unit]
+Description=meteor-detect: その週の天文薄明から観測時間を設定
+
+[Service]
+Type=oneshot
+EnvironmentFile=-%h/.config/meteor-detect/tapo.env
+ExecStart=/usr/bin/python3 %h/ClaudeCode/meteor-detect/tapo/twilight.py
