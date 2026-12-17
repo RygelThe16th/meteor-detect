@@ -111,6 +111,44 @@ def save_label(night, name, label):
 
 # ---------------------------------------------------------------- 表示用データの作成
 
+# 2560x1440 の動画は1フレーム 11MB。同時に何件も作ると Pi のメモリが尽きる
+# (→ を連打したときに OOM で落ちていた)ので、同時に作るのは2件までにする。
+_prepare_sem = threading.Semaphore(2)
+
+
+def movie_diff(movie):
+    """(フレーム数, atomcam.diff_brightest と同じ差分画像) を返す。3フレーム未満なら差分は None。
+
+    フレームを全部メモリに溜めず、1枚ずつ読みながら求める。
+    diff_brightest と同じく、最後のフレームは使わない。
+    """
+    mask = first = None
+    cap = cv2.VideoCapture(str(movie))
+    n, prev, pending, out = 0, None, None, None
+    try:
+        while True:
+            ok, f = cap.read()
+            if not ok:
+                break
+            if first is None:
+                first = True
+                mask = atomcam.make_mask(f.shape[1], f.shape[0], MASK)
+            if mask is not None:
+                f = cv2.bitwise_or(f, mask)
+            n += 1
+            if pending is not None:          # pending は「最後ではない」ことが確定した
+                dd = cv2.subtract(prev, pending)
+                out = dd if out is None else cv2.max(dd, out)
+                prev = pending
+            if prev is None:
+                prev = f
+            else:
+                pending = f
+    finally:
+        cap.release()
+    return n, (out if n >= 3 else None)
+
+
 def prepare(night, name):
     """縮小画像・切り出し画像・切り出し動画を作る(キャッシュ済みなら何もしない)。"""
     d = night_dir(night)
@@ -129,20 +167,12 @@ def prepare(night, name):
                     [cv2.IMWRITE_JPEG_QUALITY, 85])
 
         movie = d / ("movie-" + name + ".mp4")
-        frames = []
-        cap = cv2.VideoCapture(str(movie))
-        while True:
-            ok, f = cap.read()
-            if not ok:
-                break
-            frames.append(f)
-        cap.release()
-
+        with _prepare_sem:
+            nframes, diff = movie_diff(movie)
         lines = None
-        diff = np.zeros_like(comp)
-        if len(frames) >= 3:
-            mask = atomcam.make_mask(w, h, MASK)
-            diff = atomcam.diff_brightest(frames, mask)
+        if diff is None:
+            diff = np.zeros_like(comp)
+        else:
             lines = atomcam.detect(diff, atomcam.scaled_min_length(None, w))
         if lines is not None:
             L = lines.reshape(-1, 4)
@@ -167,13 +197,13 @@ def prepare(night, name):
         tile = cv2.resize(np.hstack([c1, c2]), (1040, 520))
         cv2.imwrite(str(cache / "crop.jpg"), tile, [cv2.IMWRITE_JPEG_QUALITY, 88])
 
-        info = dict(nframes=len(frames), nlines=0 if lines is None else len(lines),
+        info = dict(nframes=nframes, nlines=0 if lines is None else len(lines),
                     crop=[x0, y0, size], frame=[w, h])
         (cache / "info.json").write_text(json.dumps(info))
 
         # ブラウザで再生できる H.264 にして、切り出し部分だけを動画にする。
         tmp = cache / "crop.tmp.mp4"
-        if frames:
+        if nframes:
             subprocess.run(
                 ["ffmpeg", "-v", "error", "-y", "-i", str(movie),
                  "-vf", "crop={0}:{0}:{1}:{2},scale=520:520".format(size, x0, y0),
@@ -356,7 +386,8 @@ PAGE = r"""<!doctype html>
 body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 system-ui,sans-serif}
 header{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:8px 16px;background:var(--panel)}
 header b{font-size:16px}
-select,button{background:#262d36;color:var(--fg);border:1px solid #3a4350;border-radius:6px;padding:4px 8px;font:inherit}
+#jump{width:7em}
+select,button,input{background:#262d36;color:var(--fg);border:1px solid #3a4350;border-radius:6px;padding:4px 8px;font:inherit}
 #prog{color:var(--dim)}
 main{display:grid;align-items:start;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:12px;padding:12px 16px}
 @media (max-width:900px){main{grid-template-columns:1fr}}
@@ -387,6 +418,7 @@ dialog h2{margin:0 0 8px;font-size:16px}
   <select id="filter">
     <option value="meteor">流星候補(未確認)</option><option value="meteor_all">流星(確認済みも)</option><option value="review">要確認</option><option value="todo">未確認すべて</option><option value="all">すべて</option>
   </select>
+  <input id="jump" placeholder="番号 / 02:54" title="番号(例 455)か時刻(例 02:54)を入れて Enter。G キーでここへ">
   <span id="title"></span><span id="state"></span>
   <span id="prog"></span>
   <button id="stackbtn">合成画像</button>
@@ -411,7 +443,7 @@ dialog h2{margin:0 0 8px;font-size:16px}
     <div class="box"><h3>全体(イベントの比較明合成)</h3><img id="full" alt=""></div>
     <div id="labels"></div>
     <div id="help"><kbd>1</kbd>〜<kbd>6</kbd> ラベルを付けて次へ(<kbd>6</kbd> 要確認 = 後で見直す) / <kbd>Enter</kbd> 候補(点線)のとおりにして次へ /
-<kbd>←</kbd><kbd>→</kbd> 前後 / <kbd>Space</kbd> 再生・停止 / <kbd>S</kbd> スロー(0.25倍)切り替え</div>
+<kbd>←</kbd><kbd>→</kbd> 前後 / <kbd>G</kbd> 番号・時刻へ飛ぶ / <kbd>Space</kbd> 再生・停止 / <kbd>S</kbd> スロー(0.25倍)切り替え</div>
   </div>
   <div>
     <div class="box"><h3>切り出し: 合成|差分(赤=検出した線)</h3><img id="crop" alt=""></div>
@@ -485,6 +517,28 @@ async function setLabel(k) {
   if ($("filter").value !== "all") { rebuild(); } else { pos++; }
   show();
 }
+// 番号(1始まり)か時刻(hh:mm[:ss])で飛ぶ。時刻はその時刻以前で一番近い候補へ
+// (夜をまたぐので、正午より前の時刻は翌日として比べる)
+function jumpTo(q) {
+  q = q.trim(); if (!q || !view.length) return false;
+  let m = q.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (m) {
+    const key = t => (t < "120000" ? "2" : "1") + t;
+    const want = key(m[1].padStart(2, "0") + m[2] + (m[3] || "00"));
+    let j = 0;
+    view.forEach((x, i) => { if (key(x.name.slice(8, 14)) <= want) j = i; });
+    pos = j; show(); return true;
+  }
+  if (/^\d+$/.test(q)) { pos = parseInt(q, 10) - 1; show(); return true; }
+  return false;
+}
+$("jump").addEventListener("keydown", e => {
+  e.stopPropagation();
+  if (e.key === "Enter") {
+    if (jumpTo(e.target.value)) { e.target.value = ""; e.target.blur(); }
+    else e.target.select();
+  } else if (e.key === "Escape") { e.target.value = ""; e.target.blur(); }
+});
 document.addEventListener("keydown", e => {
   if ($("stackdlg").open) return;
   // 欄を選んだ直後は ←→ が欄の切り替えになってしまうので、上下・Enter・Tab 以外はページの操作にする
@@ -497,6 +551,7 @@ document.addEventListener("keydown", e => {
   else if (e.key === "Enter") setLabel(view[pos] && view[pos].label);
   else if (e.key === "ArrowRight") { pos++; show(); }
   else if (e.key === "ArrowLeft") { pos--; show(); }
+  else if (e.key === "g" || e.key === "G") { $("jump").focus(); }
   else if (e.key === " ") { const v = $("vid"); v.paused ? v.play() : v.pause(); }
   else if (e.key === "s" || e.key === "S") { slow = !slow; $("vid").playbackRate = slow ? 0.25 : 1;
     $("spd").textContent = slow ? "(0.25倍)" : ""; }
