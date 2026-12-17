@@ -17,7 +17,8 @@
   ほかの時刻の流星は地上に対して同じ位置に重ねるので、星とは厳密には合わない
 - --trails で背景を星の軌跡(日周運動)にする。観測中に atomcam.py --trail_every が
   10分ごとに書く trail-YYYYMMDDhhmm.jpg を比較明で重ねる。--trail-from/--trail-to で時間を絞れる
-  (月や雲・薄明の時間を外すなど)
+  (月や雲・薄明の時間を外すなど)。各画像から空の明るさを引いて星の光だけを重ね、
+  --trail-cut より暗い軌跡は消す(暗い星まで写って全体が白っぽくなるのを防ぐ)
 """
 import argparse
 import csv
@@ -94,21 +95,41 @@ def night_minutes(hhmm):
     return m + 24 * 60 if m < 18 * 60 else m
 
 
-def trail_background(night, t_from=None, t_to=None):
-    """trail-*.jpg を比較明で重ねた星の軌跡と、(最初, 最後) の時刻 HHMM を返す。"""
+TRAIL_CUT = 190     # 空との差がこれより暗い星の軌跡は消す(暗い星まで写って白っぽくなるのを防ぐ)
+TRAIL_SOFT = 15     # 消す・残すの境目をなだらかにする幅
+TRAIL_SKY = 0.6     # 空・地上の明るさ(その夜で一番暗かった空)に掛ける割合
+
+
+def sky_level(img):
+    """星を除いた空の明るさ(大きな範囲のメディアン)。"""
+    h, w = img.shape[:2]
+    s = cv2.resize(img, (w // 8, h // 8), interpolation=cv2.INTER_AREA)
+    s = cv2.medianBlur(s, 15)
+    return cv2.resize(s, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+
+
+def trail_background(night, t_from=None, t_to=None, cut=TRAIL_CUT):
+    """trail-*.jpg を重ねた星の軌跡と、(最初, 最後) の時刻 HHMM を返す。
+    そのまま比較明にすると薄明や月で明るい時間の空が全体に残るので、10分ごとの画像から
+    空の明るさを引いた「星の光」だけを比較明で重ね、一番暗かった空の上に載せる。
+    空との差が cut より小さい暗い星の軌跡は消し、明るい星の軌跡はそのままの明るさで残す。"""
     paths = sorted(night.glob("trail-[0-9]*.jpg"), key=lambda p: p.stem[6:])
     lo = night_minutes(t_from) if t_from else -1
     hi = night_minutes(t_to) if t_to else 10 ** 9
     paths = [p for p in paths if lo <= night_minutes(p.stem[-4:]) < hi]
-    out = None
+    sky = light = None
     for p in paths:
         img = cv2.imread(str(p))
         if img is None:
             continue
-        out = img if out is None else cv2.max(out, img)
-    if out is None:
+        b = sky_level(img)
+        r = np.clip(img.astype(np.float32) - b, 0, None)
+        sky = b if sky is None else np.minimum(sky, b)
+        light = r if light is None else np.maximum(light, r)
+    if light is None:
         return None, None
-    return out.astype(np.float32), (paths[0].stem[-4:], paths[-1].stem[-4:])
+    light *= np.clip((light - cut + TRAIL_SOFT) / (2 * TRAIL_SOFT), 0, 1)
+    return sky * TRAIL_SKY + light, (paths[0].stem[-4:], paths[-1].stem[-4:])
 
 
 def star_score(img):
@@ -144,7 +165,7 @@ def star_background(night, names, imgs, star_time=None):
 
 def stack(night, include_auto=False, annotate=False, mask_file=None, output=None,
           progress=None, stars=False, star_time=None, trails=False,
-          trail_from=None, trail_to=None):
+          trail_from=None, trail_to=None, trail_cut=TRAIL_CUT):
     """流星を1枚に重ねて保存し、(重ねた件数, 対象の件数, 出力パス) を返す。
     対象がなければ ValueError。progress(i, n) で進み具合を知らせる。"""
     night = Path(night)
@@ -163,7 +184,7 @@ def stack(night, include_auto=False, annotate=False, mask_file=None, output=None
     imgs = {n: cv2.imread(str(night / f"{n}.jpg")) for n in names}
     base = star_name = trail_span = None
     if trails:
-        base, trail_span = trail_background(night, trail_from, trail_to)
+        base, trail_span = trail_background(night, trail_from, trail_to, trail_cut)
         if base is None:
             raise ValueError("この夜(の指定した時間)には星の軌跡の画像 trail-*.jpg がありません")
     elif stars:
@@ -235,6 +256,8 @@ def main():
                     help="背景を星の軌跡(日周運動)にする(観測中に作った trail-*.jpg を使う)")
     ap.add_argument("--trail-from", metavar="HHMM", help="--trails で使う時間の始め")
     ap.add_argument("--trail-to", metavar="HHMM", help="--trails で使う時間の終わり")
+    ap.add_argument("--trail-cut", type=float, default=TRAIL_CUT,
+                    help=f"--trails で空との差がこれより暗い軌跡を消す(大きいほど暗い星が減る。既定 {TRAIL_CUT})")
     ap.add_argument("--mask", default=str(REPO / "mask_tapo_c325wb.png"))
     ap.add_argument("-o", "--output", help="出力ファイル(既定 <夜>/meteors-<夜>[-auto][-time].jpg)")
     a = ap.parse_args()
@@ -246,7 +269,8 @@ def main():
         used, total, dst = stack(a.night, a.include_auto, a.annotate, a.mask, a.output,
                                  stars=not trails and (a.stars or bool(a.star_time)),
                                  star_time=a.star_time, trails=trails,
-                                 trail_from=a.trail_from, trail_to=a.trail_to)
+                                 trail_from=a.trail_from, trail_to=a.trail_to,
+                                 trail_cut=a.trail_cut)
     except ValueError as e:
         sys.exit(str(e))
     print(f"{used}/{total} 件を重ねました → {dst}")

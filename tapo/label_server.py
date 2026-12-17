@@ -242,14 +242,15 @@ def stack_files(night):
     return out
 
 
-def start_stack(night, include_auto, annotate, background=""):
+def start_stack(night, include_auto, annotate, background="", trail_cut=None):
     d = night_dir(night)
     with _stack_lock:
         if _stack_job.get("state") == "running":
             return False
         _stack_job.clear()
         _stack_job.update(night=night, state="running", i=0, n=0, msg="準備中",
-                          include_auto=include_auto, annotate=annotate, background=background)
+                          include_auto=include_auto, annotate=annotate, background=background,
+                          trail_cut=trail_cut)
 
     def progress(i, n):
         _stack_job.update(i=i, n=n, msg="{}/{} 件目".format(i, n))
@@ -258,7 +259,8 @@ def start_stack(night, include_auto, annotate, background=""):
         try:
             used, total, dst = stack_meteors.stack(
                 d, include_auto, annotate, MASK, progress=progress,
-                stars=background == "stars", trails=background == "trails")
+                stars=background == "stars", trails=background == "trails",
+                trail_cut=trail_cut or stack_meteors.TRAIL_CUT)
             _stack_job.update(state="done", file=dst.name,
                               msg="{}/{} 件を重ねました".format(used, total))
         except ValueError as e:
@@ -363,8 +365,10 @@ class Handler(BaseHTTPRequestHandler):
             req = json.loads(self.rfile.read(min(n, 10000)))
             if self.path == "/api/stack":
                 night_dir(req.get("night"))
+                cut = req.get("trail_cut")
+                cut = min(250.0, max(0.0, float(cut))) if isinstance(cut, (int, float)) else None
                 ok = start_stack(req.get("night"), bool(req.get("include_auto")),
-                                 bool(req.get("annotate")), str(req.get("background") or ""))
+                                 bool(req.get("annotate")), str(req.get("background") or ""), cut)
                 return self.send_json({"ok": ok} if ok else {"error": "busy"}, 200 if ok else 409)
             night, name, label = req.get("night"), req.get("name"), req.get("label")
             if label not in LABEL_KEYS or not NAME_RE.match(name or "") \
@@ -431,6 +435,9 @@ dialog h2{margin:0 0 8px;font-size:16px}
     <label>背景 <select id="stbg"><option value="">いつもの(星なし)</option>
       <option value="stars">星空(星が一番よく写った時刻)</option>
       <option value="trails">星の軌跡(日周運動、一晩分)</option></select></label>
+    <label id="stcutl" hidden>星の数 <select id="stcut"><option value="150">多め</option>
+      <option value="175">ふつう</option><option value="190" selected>少なめ</option>
+      <option value="205">明るい星だけ</option></select></label>
     <button id="stgo">作成</button>
     <button id="stclose">閉じる</button>
   </div>
@@ -590,10 +597,12 @@ function stShow(name, t) {
 }
 $("stackbtn").onclick = () => { $("stnight").textContent = night; stShown = ""; $("stackdlg").showModal(); stRefresh(); };
 $("stclose").onclick = () => $("stackdlg").close();
+$("stbg").onchange = () => { $("stcutl").hidden = $("stbg").value !== "trails"; };
 $("stackdlg").addEventListener("close", () => clearTimeout(stTimer));
 $("stgo").onclick = async () => {
   const r = await fetch("/api/stack", {method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({night, include_auto: $("stauto").checked, annotate: $("sttime").checked, background: $("stbg").value})});
+    body: JSON.stringify({night, include_auto: $("stauto").checked, annotate: $("sttime").checked, background: $("stbg").value,
+      trail_cut: Number($("stcut").value)})});
   if (!r.ok) { $("stmsg").textContent = "作成中のものがあります"; return; }
   stShown = ""; stRefresh();
 };
